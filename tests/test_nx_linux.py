@@ -1256,7 +1256,7 @@ class Patches(unittest.TestCase):
 class Language(unittest.TestCase):
     def test_everything_is_in_english(self):
         for p in HERE.rglob("*"):
-            if p.is_file() and p.suffix != ".pyc" and ".git" not in p.parts and p.parent.name != "nanosvg":
+            if p.is_file() and p.suffix not in (".pyc", ".png") and ".git" not in p.parts and p.parent.name != "nanosvg":
                 self.assertTrue(p.read_text(encoding="utf-8").isascii(), p)
 
 

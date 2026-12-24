@@ -4,7 +4,11 @@ Installs and runs Siemens NX 2606 (Designcenter) on Linux with its own patched b
 
 Your system's Wine is not touched. Siemens files and the licence check are not changed.
 
-> **Experimental.** Used on one PC with Kubuntu 26.04 and an NVIDIA graphics card. Also installed twice on a clean Ubuntu 26.04 in a virtual machine without a graphics card, where NX opened, turned and saved an assembly of 172 parts. Work on copies of your parts and keep backups.
+![NX 2606 on Kubuntu 26.04 with a planetary gearbox, an assembly of 24 parts](docs/nx.png)
+
+> **Experimental.** Used on one PC with Kubuntu 26.04 and an NVIDIA graphics card. Also installed three times on a clean Ubuntu 26.04 in a virtual machine without a graphics card, where NX opened, turned and saved an assembly of 172 parts. Work on copies of your parts and keep backups.
+>
+> **Mostly written by AI.** An AI assistant (Claude) wrote most of this code. The next section says what was tested and what was not.
 >
 > **Unofficial.** Not affiliated with or endorsed by Siemens. You need your own NX installer and a valid licence; neither is included, and Siemens no longer supports NX with a window on Linux. Check that your licence terms allow this use.
 
@@ -137,4 +141,4 @@ The last command also deletes your NX settings and everything you saved inside t
 
 MIT, except for `patches/`: they are LGPL-2.1-or-later like Wine, and nanosvg in there has the zlib licence. This project builds on Wine and on the work of others, all of them are named in [NOTICE.md](NOTICE.md).
 
-Most of this code was written by an AI assistant (Claude). Wine does not accept such code, so please do not send these patches there.
+Wine does not accept code written by AI, so please do not send these patches there.
