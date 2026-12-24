@@ -1,0 +1,98 @@
+Subject: user32: break lines in DrawText only where Windows does
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+From https://github.com/V-Conet/wine4ug (MIT licence stated in its README), unchanged.
+
+diff --git a/dlls/user32/text.c b/dlls/user32/text.c
+index d036176..1e6df1a 100644
+--- a/dlls/user32/text.c
++++ b/dlls/user32/text.c
+@@ -348,6 +348,42 @@ static void TEXT_PathEllipsify (HDC hdc, WCHAR *str, unsigned int max_len,
+  *     DT_PATH_ELLIPSIS is
+  */
+ 
++/* East Asian Wide (W) and Fullwidth (F) characters.  Windows' DrawText only
++ * breaks lines at whitespace and at these characters (unless
++ * DT_NOFULLWIDTHCHARBREAK is given); notably it does not break after hyphens
++ * or other UAX #14 soft break opportunities. */
++static BOOL is_fullwidth_char( WCHAR ch )
++{
++    return (ch >= 0x1100 && ch <= 0x115f) ||
++           (ch >= 0x2e80 && ch <= 0x303e) ||
++           (ch >= 0x3041 && ch <= 0x30ff) ||
++           (ch >= 0x3105 && ch <= 0x312f) ||
++           (ch >= 0x3131 && ch <= 0x318e) ||
++           (ch >= 0x3190 && ch <= 0x31e5) ||
++           (ch >= 0x31ef && ch <= 0x321e) ||
++           (ch >= 0x3220 && ch <= 0x3247) ||
++           (ch >= 0x3250 && ch <= 0xa48c) ||
++           (ch >= 0xa490 && ch <= 0xa4c6) ||
++           (ch >= 0xa960 && ch <= 0xa97c) ||
++           (ch >= 0xac00 && ch <= 0xd7a3) ||
++           (ch >= 0xf900 && ch <= 0xfaff) ||
++           (ch >= 0xfe10 && ch <= 0xfe19) ||
++           (ch >= 0xfe30 && ch <= 0xfe52) ||
++           (ch >= 0xfe54 && ch <= 0xfe66) ||
++           (ch >= 0xfe68 && ch <= 0xfe6b) ||
++           (ch >= 0xff01 && ch <= 0xff60) ||
++           (ch >= 0xffe0 && ch <= 0xffe6);
++}
++
++/* Is there a word break opportunity before str[i]? */
++static BOOL word_break_before( const WCHAR *str, const SCRIPT_LOGATTR *sla, int i, UINT format )
++{
++    if (i <= 0) return FALSE;
++    if (sla[i].fWhiteSpace || sla[i - 1].fWhiteSpace) return TRUE;
++    if (format & DT_NOFULLWIDTHCHARBREAK) return FALSE;
++    return is_fullwidth_char( str[i] ) || is_fullwidth_char( str[i - 1] );
++}
++
+ static void TEXT_WordBreak (HDC hdc, WCHAR *str, unsigned int max_str,
+                             unsigned int *len_str,
+                             int width, int format, unsigned int chars_fit,
+@@ -377,7 +413,7 @@ static void TEXT_WordBreak (HDC hdc, WCHAR *str, unsigned int max_str,
+     word_fits = TRUE;
+     if (!chars_fit)
+         word_fits = FALSE;
+-    else if (sla[i].fSoftBreak || *p == SYMBOL_SPACE) /* chars_fit < *len_str so this is valid */
++    else if (word_break_before(str, sla, i, format) || *p == SYMBOL_SPACE) /* chars_fit < *len_str so this is valid */
+     {
+          /* the word just fitted */
+         p--;
+@@ -385,10 +421,19 @@ static void TEXT_WordBreak (HDC hdc, WCHAR *str, unsigned int max_str,
+     else
+     {
+         /* keep SYMBOL_SPACE on the same line if it fits */
+-        while (i > 0 && !(sla[i--].fWhiteSpace || p[-1] == SYMBOL_SPACE ))
++        while (i > 0)
++        {
++            if (sla[i].fWhiteSpace || p[-1] == SYMBOL_SPACE ||
++                (!(format & DT_NOFULLWIDTHCHARBREAK) &&
++                 (is_fullwidth_char(p[0]) || is_fullwidth_char(p[-1]))))
++                break;
++            i--;
+             p--;
++        }
++        word_fits = (i > 1) || (i == 1 && (sla[1].fWhiteSpace ||
++                    (!(format & DT_NOFULLWIDTHCHARBREAK) &&
++                     (is_fullwidth_char(str[1]) || is_fullwidth_char(str[0])))));
+         p--;
+-        word_fits = (i != 0 || sla[i+1].fWhiteSpace);
+     }
+ 
+     /* If there was one. */
+@@ -430,9 +475,13 @@ static void TEXT_WordBreak (HDC hdc, WCHAR *str, unsigned int max_str,
+             const WCHAR *e = str + *len_str;
+             p = str + chars_fit;
+             while (p < e && *p != SPACE)
++            {
++                if (p > str + chars_fit && word_break_before(str, sla, p - str, format))
++                    break;
+                 p++;
++            }
+             *chars_used = p - str;
+-            if (p < e) /* i.e. loop failed because *p == SPACE */
++            if (p < e && *p == SPACE) /* i.e. loop failed because *p == SPACE */
+                 (*chars_used)++;
+ 
+             /* include the whole word; it may be ellipsified later */

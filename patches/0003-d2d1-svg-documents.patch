@@ -1,0 +1,810 @@
+Subject: d2d1: draw SVG documents
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Based on the newer Wine source: include/d2d1svg.idl and the object in svg.c,
+Copyright 2025-2026 Jeff Smith. Reading and drawing were written for nx-linux
+with the help of an AI (Claude).
+
+The toolbar icons of NX are SVG documents. Wine 11.23 cannot create them and the
+newer Wine does not draw them yet. The parser and rasterizer is nanosvg (zlib
+licence), build-wine.sh adds its two headers.
+
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -170,6 +170,23 @@
+     size_t count;
+ };
+ 
++struct d2d_svg_doc
++{
++    ID2D1SvgDocument ID2D1SvgDocument_iface;
++    LONG refcount;
++
++    ID2D1Factory *factory;
++    D2D1_SIZE_F viewport_size;
++    char *text;
++};
++
++struct d2d_device_context;
++
++HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
++        D2D1_SIZE_F viewport_size, struct d2d_svg_doc **doc);
++void d2d_svg_doc_draw(struct d2d_svg_doc *doc, struct d2d_device_context *context);
++struct d2d_svg_doc *unsafe_impl_from_ID2D1SvgDocument(ID2D1SvgDocument *iface);
++
+ struct d2d_device_context
+ {
+     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -3162,16 +3162,38 @@
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateSvgDocument(ID2D1DeviceContext6 *iface,
+         IStream *input_xml_stream, D2D1_SIZE_F viewport_size, ID2D1SvgDocument **svg_document)
+ {
+-    FIXME("iface %p, input_xml_stream %p, svg_document %p stub!\n", iface, input_xml_stream,
+-            svg_document);
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++    struct d2d_svg_doc *doc;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, input_xml_stream %p, viewport_size {%.8e, %.8e}, svg_document %p.\n",
++            iface, input_xml_stream, viewport_size.width, viewport_size.height, svg_document);
++
++    *svg_document = NULL;
++    if (SUCCEEDED(hr = d2d_svg_doc_create(context, input_xml_stream, viewport_size, &doc)))
++        *svg_document = &doc->ID2D1SvgDocument_iface;
++
++    return hr;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawSvgDocument(ID2D1DeviceContext6 *iface,
+         ID2D1SvgDocument *svg_document)
+ {
+-    FIXME("iface %p, svg_document %p stub!\n", iface, svg_document);
++    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
++
++    TRACE("iface %p, svg_document %p.\n", iface, svg_document);
++
++    if (FAILED(context->error.code))
++        return;
++
++    if (context->target.type == D2D_TARGET_UNKNOWN)
++    {
++        d2d_device_context_set_error(context, D2DERR_WRONG_STATE);
++        return;
++    }
++
++    if (svg_document)
++        d2d_svg_doc_draw(unsafe_impl_from_ID2D1SvgDocument(svg_document), context);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateColorContextFromDxgiColorSpace(
+--- a/dlls/d2d1/Makefile.in
++++ b/dlls/d2d1/Makefile.in
+@@ -22,4 +22,5 @@
+ 	sprite_batch.c \
+ 	state_block.c \
+ 	stroke.c \
++	svg.c \
+ 	wic_render_target.c
+--- a/dlls/d2d1/svg.c
++++ b/dlls/d2d1/svg.c
+@@ -0,0 +1,410 @@
++/*
++ * Copyright 2025-2026 Jeff Smith
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "d2d1_private.h"
++
++/* The SVG parser and rasterizer, a header library with the zlib licence. Wine forbids strncpy(), nanosvg uses it correctly. */
++#undef strncpy
++#define NANOSVG_IMPLEMENTATION
++#include "nanosvg.h"
++#define NANOSVGRAST_IMPLEMENTATION
++#include "nanosvgrast.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(d2d);
++
++#define SVG_MAX_PIXELS 8192.0f
++
++static inline struct d2d_svg_doc *impl_from_ID2D1SvgDocument(ID2D1SvgDocument *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_svg_doc, ID2D1SvgDocument_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_QueryInterface(ID2D1SvgDocument *iface, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_ID2D1SvgDocument)
++            || IsEqualGUID(iid, &IID_ID2D1Resource)
++            || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID2D1SvgDocument_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_svg_doc_AddRef(ID2D1SvgDocument *iface)
++{
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++    ULONG refcount = InterlockedIncrement(&doc->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_svg_doc_Release(ID2D1SvgDocument *iface)
++{
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++    ULONG refcount = InterlockedDecrement(&doc->refcount);
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        ID2D1Factory_Release(doc->factory);
++        free(doc->text);
++        free(doc);
++    }
++
++    return refcount;
++}
++
++static void STDMETHODCALLTYPE d2d_svg_doc_GetFactory(ID2D1SvgDocument *iface, ID2D1Factory **factory)
++{
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++
++    TRACE("iface %p, factory %p.\n", iface, factory);
++
++    ID2D1Factory_AddRef(*factory = doc->factory);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_SetViewportSize(ID2D1SvgDocument *iface, D2D1_SIZE_F size)
++{
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++
++    TRACE("iface %p, size {%f, %f}.\n", iface, size.width, size.height);
++
++    if (size.width <= 0.0 || size.height <= 0.0)
++        return E_INVALIDARG;
++
++    doc->viewport_size = size;
++    return S_OK;
++}
++
++static D2D1_SIZE_F * STDMETHODCALLTYPE d2d_svg_doc_GetViewportSize(ID2D1SvgDocument *iface, D2D1_SIZE_F *size)
++{
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++
++    TRACE("iface %p, size %p.\n", iface, size);
++
++    *size = doc->viewport_size;
++    return size;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_SetRoot(ID2D1SvgDocument *iface, ID2D1SvgElement *root)
++{
++    FIXME("iface %p, root %p stub!\n", iface, root);
++
++    return E_NOTIMPL;
++}
++
++static void STDMETHODCALLTYPE d2d_svg_doc_GetRoot(ID2D1SvgDocument *iface, ID2D1SvgElement **root)
++{
++    FIXME("iface %p, root %p stub!\n", iface, root);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_FindElementById(ID2D1SvgDocument *iface, const WCHAR *id,
++        ID2D1SvgElement **element)
++{
++    FIXME("iface %p, id %s, element %p stub!\n", iface, debugstr_w(id), element);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_Serialize(ID2D1SvgDocument *iface, IStream *output_xml_stream,
++        ID2D1SvgElement *subtree)
++{
++    FIXME("iface %p, output_xml_stream %p, subtree %p stub!\n", iface, output_xml_stream, subtree);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_Deserialize(ID2D1SvgDocument *iface, IStream *input_xml_stream,
++        ID2D1SvgElement **subtree)
++{
++    FIXME("iface %p, input_xml_stream %p, subtree %p stub!\n", iface, input_xml_stream, subtree);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_CreatePaint(ID2D1SvgDocument *iface, D2D1_SVG_PAINT_TYPE paint_type,
++        const D2D1_COLOR_F *color, const WCHAR *id, ID2D1SvgPaint **paint)
++{
++    FIXME("iface %p, paint_type %d, color %p, id %s, paint %p stub!\n",
++            iface, paint_type, color, debugstr_w(id), paint);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_CreateStrokeDashArray(ID2D1SvgDocument *iface,
++        const D2D1_SVG_LENGTH *dashes, UINT32 dashes_count, ID2D1SvgStrokeDashArray **stroke_dash_array)
++{
++    FIXME("iface %p, dashes %p, dashes_count %u, stroke_dash_array %p stub!\n",
++            iface, dashes, dashes_count, stroke_dash_array);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_CreatePointCollection(ID2D1SvgDocument *iface,
++        const D2D1_POINT_2F *points, UINT32 points_count, ID2D1SvgPointCollection **point_collection)
++{
++    FIXME("iface %p, points %p, points_count %u, point_collection %p stub!\n",
++            iface, points, points_count, point_collection);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_doc_CreatePathData(ID2D1SvgDocument *iface, const float *segment_data,
++        UINT32 segment_data_count, const D2D1_SVG_PATH_COMMAND *commands, UINT32 commands_count,
++        ID2D1SvgPathData **path_data)
++{
++    FIXME("iface %p, segment_data %p, segment_data_count %u, commands %p, commands_count %u, "
++            "path_data %p stub!\n",
++            iface, segment_data, segment_data_count, commands, commands_count, path_data);
++
++    return E_NOTIMPL;
++}
++
++static const struct ID2D1SvgDocumentVtbl d2d_svg_doc_vtbl =
++{
++    d2d_svg_doc_QueryInterface,
++    d2d_svg_doc_AddRef,
++    d2d_svg_doc_Release,
++    d2d_svg_doc_GetFactory,
++    d2d_svg_doc_SetViewportSize,
++    d2d_svg_doc_GetViewportSize,
++    d2d_svg_doc_SetRoot,
++    d2d_svg_doc_GetRoot,
++    d2d_svg_doc_FindElementById,
++    d2d_svg_doc_Serialize,
++    d2d_svg_doc_Deserialize,
++    d2d_svg_doc_CreatePaint,
++    d2d_svg_doc_CreateStrokeDashArray,
++    d2d_svg_doc_CreatePointCollection,
++    d2d_svg_doc_CreatePathData,
++};
++
++struct d2d_svg_doc *unsafe_impl_from_ID2D1SvgDocument(ID2D1SvgDocument *iface)
++{
++    assert(iface->lpVtbl == &d2d_svg_doc_vtbl);
++    return impl_from_ID2D1SvgDocument(iface);
++}
++
++/* Reads the whole stream into a zero terminated string. */
++static HRESULT svg_read_stream(IStream *stream, char **text)
++{
++    ULONG count, used = 0, size = 4096;
++    char *data, *tmp;
++    HRESULT hr;
++
++    if (!(data = malloc(size)))
++        return E_OUTOFMEMORY;
++
++    for (;;)
++    {
++        count = 0;
++        if (FAILED(hr = IStream_Read(stream, data + used, size - used - 1, &count)))
++        {
++            free(data);
++            return hr;
++        }
++        if (!count)
++            break;
++        used += count;
++        if (size - used > 1)
++            continue;
++        if (size > INT_MAX / 2 || !(tmp = realloc(data, size * 2)))
++        {
++            free(data);
++            return E_OUTOFMEMORY;
++        }
++        data = tmp;
++        size *= 2;
++    }
++
++    data[used] = 0;
++    *text = data;
++    return S_OK;
++}
++
++/* Like nsvgParse(), but an image without a size of its own fills the viewport of the document. */
++static NSVGimage *svg_parse(const struct d2d_svg_doc *doc)
++{
++    NSVGparser *parser;
++    NSVGimage *image;
++    char *text;
++
++    /* The parser writes into the text. */
++    if (!(text = strdup(doc->text)))
++        return NULL;
++    if (!(parser = nsvg__createParser()))
++    {
++        free(text);
++        return NULL;
++    }
++
++    parser->dpi = 96.0f;
++    nsvg__parseXML(text, nsvg__startElement, nsvg__endElement, nsvg__content, parser);
++    if (parser->image->width <= 0.0f)
++        parser->image->width = doc->viewport_size.width;
++    if (parser->image->height <= 0.0f)
++        parser->image->height = doc->viewport_size.height;
++    nsvg__createGradients(parser);
++    nsvg__scaleToViewbox(parser, "px");
++
++    image = parser->image;
++    parser->image = NULL;
++    nsvg__deleteParser(parser);
++    free(text);
++    return image;
++}
++
++/* Direct2D expects BGRA with premultiplied alpha, nanosvg writes RGBA without it. */
++static void svg_convert_pixels(BYTE *pixels, unsigned int count)
++{
++    unsigned int i;
++    BYTE r, g, b, a;
++
++    for (i = 0; i < count; ++i, pixels += 4)
++    {
++        r = pixels[0];
++        g = pixels[1];
++        b = pixels[2];
++        a = pixels[3];
++        pixels[0] = (b * a + 127) / 255;
++        pixels[1] = (g * a + 127) / 255;
++        pixels[2] = (r * a + 127) / 255;
++    }
++}
++
++/* Draws the image into a bitmap with the resolution of the target and then draws this bitmap. Without rotation
++ * the pixels of the bitmap lie exactly on those of the target, so nothing gets blurred. */
++void d2d_svg_doc_draw(struct d2d_svg_doc *doc, struct d2d_device_context *context)
++{
++    const D2D1_MATRIX_3X2_F *m = &context->drawing_state.transform;
++    ID2D1DeviceContext6 *iface = &context->ID2D1DeviceContext6_iface;
++    float unit_x = 1.0f, unit_y = 1.0f, scale_x, scale_y, scale, offset_x = 0.0f, offset_y = 0.0f;
++    D2D1_BITMAP_INTERPOLATION_MODE mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
++    D2D1_BITMAP_PROPERTIES bitmap_desc;
++    NSVGrasterizer *rasterizer = NULL;
++    NSVGimage *image = NULL;
++    BYTE *pixels = NULL;
++    ID2D1Bitmap *bitmap;
++    D2D1_SIZE_U size;
++    D2D1_RECT_F rect;
++    HRESULT hr;
++
++    if (context->drawing_state.unitMode != D2D1_UNIT_MODE_PIXELS)
++    {
++        unit_x = context->desc.dpiX / 96.0f;
++        unit_y = context->desc.dpiY / 96.0f;
++    }
++
++    scale_x = hypotf(m->_11, m->_12) * unit_x;
++    scale_y = hypotf(m->_21, m->_22) * unit_y;
++    scale = max(scale_x, scale_y);
++    if (!(scale > 0.0f) || !isfinite(scale))
++        return;
++
++    if (!(image = svg_parse(doc)))
++    {
++        WARN("Failed to parse the document.\n");
++        return;
++    }
++    if (!(image->width > 0.0f) || !(image->height > 0.0f) || !isfinite(image->width) || !isfinite(image->height))
++        goto done;
++
++    if (m->_12 == 0.0f && m->_21 == 0.0f && m->_11 > 0.0f && m->_22 > 0.0f
++            && fabsf(scale_x - scale_y) <= scale / SVG_MAX_PIXELS)
++    {
++        offset_x = m->_31 * unit_x - floorf(m->_31 * unit_x);
++        offset_y = m->_32 * unit_y - floorf(m->_32 * unit_y);
++        mode = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
++    }
++    if (max(image->width, image->height) * scale > SVG_MAX_PIXELS - 1.0f)
++    {
++        scale = (SVG_MAX_PIXELS - 1.0f) / max(image->width, image->height);
++        offset_x = offset_y = 0.0f;
++        mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
++    }
++
++    /* 0.01: a size like 16.00001 must not add a row of pixels. */
++    size.width = max(1, ceilf(image->width * scale + offset_x - 0.01f));
++    size.height = max(1, ceilf(image->height * scale + offset_y - 0.01f));
++    if (!(rasterizer = nsvgCreateRasterizer()) || !(pixels = calloc(size.height, size.width * 4)))
++        goto done;
++    nsvgRasterize(rasterizer, image, offset_x, offset_y, scale, pixels, size.width, size.height, size.width * 4);
++    svg_convert_pixels(pixels, size.width * size.height);
++
++    bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    bitmap_desc.dpiX = bitmap_desc.dpiY = 96.0f;
++    if (FAILED(hr = ID2D1RenderTarget_CreateBitmap((ID2D1RenderTarget *)iface, size, pixels,
++            size.width * 4, &bitmap_desc, &bitmap)))
++    {
++        WARN("Failed to create a bitmap, hr %#lx.\n", hr);
++        goto done;
++    }
++
++    rect.left = -offset_x / scale;
++    rect.top = -offset_y / scale;
++    rect.right = (size.width - offset_x) / scale;
++    rect.bottom = (size.height - offset_y) / scale;
++    ID2D1RenderTarget_DrawBitmap((ID2D1RenderTarget *)iface, bitmap, &rect, 1.0f, mode, NULL);
++    ID2D1Bitmap_Release(bitmap);
++
++done:
++    free(pixels);
++    nsvgDeleteRasterizer(rasterizer);
++    nsvgDelete(image);
++}
++
++HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
++        D2D1_SIZE_F viewport_size, struct d2d_svg_doc **doc)
++{
++    HRESULT hr;
++
++    if (viewport_size.width <= 0.0 || viewport_size.height <= 0.0)
++        return E_INVALIDARG;
++
++    if (!(*doc = calloc(1, sizeof(**doc))))
++        return E_OUTOFMEMORY;
++
++    /* Without a stream the document is empty. */
++    hr = input_xml_stream ? svg_read_stream(input_xml_stream, &(*doc)->text) : S_OK;
++    if (SUCCEEDED(hr) && !(*doc)->text && !((*doc)->text = strdup("<svg/>")))
++        hr = E_OUTOFMEMORY;
++    if (FAILED(hr))
++    {
++        free(*doc);
++        *doc = NULL;
++        return hr;
++    }
++
++    (*doc)->ID2D1SvgDocument_iface.lpVtbl = &d2d_svg_doc_vtbl;
++    (*doc)->refcount = 1;
++    ID2D1Factory_AddRef((*doc)->factory = context->factory);
++    (*doc)->viewport_size = viewport_size;
++    TRACE("Created svg document %p.\n", *doc);
++
++    return S_OK;
++}
+--- a/include/d2d1_3.idl
++++ b/include/d2d1_3.idl
+@@ -18,6 +18,7 @@
+ 
+ import "d2d1_2.idl";
+ import "d2d1effects_2.idl";
++import "d2d1svg.idl";
+ 
+ interface IDWriteFontFace;
+ 
+@@ -530,8 +531,6 @@
+     );
+ }
+ 
+-interface ID2D1SvgDocument;
+-
+ [
+     object,
+     uuid(1ab42875-c57f-4be9-bd85-9cd78d6f55ee),
+--- a/include/d2d1svg.idl
++++ b/include/d2d1svg.idl
+@@ -0,0 +1,275 @@
++/*
++ * Copyright 2025-2026 Jeff Smith
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "d2d1.idl";
++
++typedef enum D2D1_SVG_ATTRIBUTE_POD_TYPE
++{
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_FLOAT = 0,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_COLOR = 1,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_FILL_MODE = 2,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_DISPLAY = 3,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_OVERFLOW = 4,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_LINE_CAP = 5,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_LINE_JOIN = 6,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_VISIBILITY = 7,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_MATRIX = 8,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_UNIT_TYPE = 9,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_EXTEND_MODE = 10,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_PRESERVE_ASPECT_RATIO = 11,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX = 12,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH = 13,
++    D2D1_SVG_ATTRIBUTE_POD_TYPE_FORCE_DWORD = 0xffffffff
++} D2D1_SVG_ATTRIBUTE_POD_TYPE;
++
++typedef enum D2D1_SVG_ATTRIBUTE_STRING_TYPE
++{
++    D2D1_SVG_ATTRIBUTE_STRING_TYPE_SVG = 0,
++    D2D1_SVG_ATTRIBUTE_STRING_TYPE_ID = 1,
++    D2D1_SVG_ATTRIBUTE_STRING_TYPE_FORCE_DWORD = 0xffffffff
++} D2D1_SVG_ATTRIBUTE_STRING_TYPE;
++
++typedef enum D2D1_SVG_LENGTH_UNITS
++{
++    D2D1_SVG_LENGTH_UNITS_NUMBER = 0,
++    D2D1_SVG_LENGTH_UNITS_PERCENTAGE = 1,
++    D2D1_SVG_LENGTH_UNITS_FORCE_DWORD = 0xffffffff
++} D2D1_SVG_LENGTH_UNITS;
++
++typedef enum D2D1_SVG_PAINT_TYPE
++{
++    D2D1_SVG_PAINT_TYPE_NONE = 0,
++    D2D1_SVG_PAINT_TYPE_COLOR = 1,
++    D2D1_SVG_PAINT_TYPE_CURRENT_COLOR = 2,
++    D2D1_SVG_PAINT_TYPE_URI = 3,
++    D2D1_SVG_PAINT_TYPE_URI_NONE = 4,
++    D2D1_SVG_PAINT_TYPE_URI_COLOR = 5,
++    D2D1_SVG_PAINT_TYPE_URI_CURRENT_COLOR = 6,
++    D2D1_SVG_PAINT_TYPE_FORCE_DWORD = 0xffffffff
++} D2D1_SVG_PAINT_TYPE;
++
++typedef enum D2D1_SVG_PATH_COMMAND
++{
++    D2D1_SVG_PATH_COMMAND_CLOSE_PATH = 0,
++    D2D1_SVG_PATH_COMMAND_MOVE_ABSOLUTE = 1,
++    D2D1_SVG_PATH_COMMAND_MOVE_RELATIVE = 2,
++    D2D1_SVG_PATH_COMMAND_LINE_ABSOLUTE = 3,
++    D2D1_SVG_PATH_COMMAND_LINE_RELATIVE = 4,
++    D2D1_SVG_PATH_COMMAND_CUBIC_ABSOLUTE = 5,
++    D2D1_SVG_PATH_COMMAND_CUBIC_RELATIVE = 6,
++    D2D1_SVG_PATH_COMMAND_QUADRADIC_ABSOLUTE = 7,
++    D2D1_SVG_PATH_COMMAND_QUADRADIC_RELATIVE = 8,
++    D2D1_SVG_PATH_COMMAND_ARC_ABSOLUTE = 9,
++    D2D1_SVG_PATH_COMMAND_ARC_RELATIVE = 10,
++    D2D1_SVG_PATH_COMMAND_HORIZONTAL_ABSOLUTE = 11,
++    D2D1_SVG_PATH_COMMAND_HORIZONTAL_RELATIVE = 12,
++    D2D1_SVG_PATH_COMMAND_VERTICAL_ABSOLUTE = 13,
++    D2D1_SVG_PATH_COMMAND_VERTICAL_RELATIVE = 14,
++    D2D1_SVG_PATH_COMMAND_CUBIC_SMOOTH_ABSOLUTE = 15,
++    D2D1_SVG_PATH_COMMAND_CUBIC_SMOOTH_RELATIVE = 16,
++    D2D1_SVG_PATH_COMMAND_QUADRADIC_SMOOTH_ABSOLUTE = 17,
++    D2D1_SVG_PATH_COMMAND_QUADRADIC_SMOOTH_RELATIVE = 18,
++    D2D1_SVG_PATH_COMMAND_FORCE_DWORD = 0xffffffff
++} D2D1_SVG_PATH_COMMAND;
++
++typedef struct D2D1_SVG_LENGTH
++{
++    float value;
++    D2D1_SVG_LENGTH_UNITS units;
++} D2D1_SVG_LENGTH;
++
++interface ID2D1SvgDocument;
++
++interface ID2D1SvgAttribute;
++interface ID2D1SvgPaint;
++interface ID2D1SvgStrokeDashArray;
++interface ID2D1SvgPointCollection;
++interface ID2D1SvgPathData;
++
++[
++    local,
++    object,
++    uuid(ac7b67a6-183e-49c1-a823-0ebe40b0db29)
++]
++interface ID2D1SvgElement : ID2D1Resource
++{
++    void GetDocument(
++        [out] ID2D1SvgDocument **document
++    );
++    HRESULT GetTagName(
++        [out] WCHAR *name,
++        [in] UINT32 name_count
++    );
++    UINT32 GetTagNameLength();
++    BOOL IsTextContent();
++    void GetParent(
++        [out] ID2D1SvgElement **parent
++    );
++    BOOL HasChildren();
++    void GetFirstChild(
++        [out] ID2D1SvgElement **child
++    );
++    void GetLastChild(
++        [out] ID2D1SvgElement **child
++    );
++    HRESULT GetPreviousChild(
++        [in] ID2D1SvgElement *ref_child,
++        [out] ID2D1SvgElement **prev_child
++    );
++    HRESULT GetNextChild(
++        [in] ID2D1SvgElement *ref_child,
++        [out] ID2D1SvgElement **next_child
++    );
++    HRESULT InsertChildBefore(
++        [in] ID2D1SvgElement *new_child,
++        [in, optional] ID2D1SvgElement *ref_child
++    );
++    HRESULT AppendChild(
++        [in] ID2D1SvgElement *new_child
++    );
++    HRESULT ReplaceChild(
++        [in] ID2D1SvgElement *new_child,
++        [in] ID2D1SvgElement *old_child
++    );
++    HRESULT RemoveChild(
++        [in] ID2D1SvgElement *old_child
++    );
++    HRESULT CreateChild(
++        [in] const WCHAR *tag_name,
++        [out] ID2D1SvgElement **new_child
++    );
++    BOOL IsAttributeSpecified(
++        [in] const WCHAR *name,
++        [out, optional] BOOL *inherited
++    );
++    UINT32 GetSpecifiedAttributeCount();
++    HRESULT GetSpecifiedAttributeName(
++        [in] UINT32 index,
++        [out] WCHAR *name,
++        [in] UINT32 name_count,
++        [out, optional] BOOL *inherited
++    );
++    HRESULT GetSpecifiedAttributeNameLength(
++        [in] UINT32 index,
++        [out] UINT32 *name_length,
++        [out, optional] BOOL *inherited
++    );
++    HRESULT RemoveAttribute(
++        [in] const WCHAR *name
++    );
++    HRESULT SetTextValue(
++        [in] const WCHAR *text,
++        [in] UINT32 text_count
++    );
++    HRESULT GetTextValue(
++        [out] WCHAR *text,
++        [in] UINT32 text_count
++    );
++    UINT32 GetTextValueLength();
++    HRESULT SetAttributeValue(
++        [in] const WCHAR *name,
++        [in] D2D1_SVG_ATTRIBUTE_STRING_TYPE type,
++        [in] const WCHAR *value
++    );
++    HRESULT GetAttributeValue(
++        [in] const WCHAR *name,
++        [in] D2D1_SVG_ATTRIBUTE_STRING_TYPE type,
++        [out] WCHAR *value,
++        [in] UINT32 value_count
++    );
++    HRESULT GetAttributeValueLength(
++        [in] const WCHAR *name,
++        [in] D2D1_SVG_ATTRIBUTE_STRING_TYPE type,
++        [out] UINT32 *value_length
++    );
++    HRESULT SetAttributeValue(
++        [in] const WCHAR *name,
++        [in] D2D1_SVG_ATTRIBUTE_POD_TYPE type,
++        [in] const void *value,
++        [in] UINT32 value_size
++    );
++    HRESULT GetAttributeValue(
++        [in] const WCHAR *name,
++        [in] D2D1_SVG_ATTRIBUTE_POD_TYPE type,
++        [out] void *value,
++        [in] UINT32 value_size
++    );
++    HRESULT SetAttributeValue(
++        [in] const WCHAR *name,
++        [in] ID2D1SvgAttribute *value
++    );
++    HRESULT GetAttributeValue(
++        [in] const WCHAR *name,
++        [in] REFIID riid,
++        [out] void **value
++    );
++}
++
++[
++    local,
++    object,
++    uuid(86b88e4d-afa4-4d7b-88e4-68a51c4a0aec),
++]
++interface ID2D1SvgDocument : ID2D1Resource
++{
++    HRESULT SetViewportSize(
++        [in] D2D1_SIZE_F viewport_size
++    );
++    D2D1_SIZE_F GetViewportSize();
++    HRESULT SetRoot(
++        [in, optional] ID2D1SvgElement *root
++    );
++    void GetRoot(
++        [out] ID2D1SvgElement **root
++    );
++    HRESULT FindElementById(
++        [in] const WCHAR *id,
++        [out] ID2D1SvgElement **element
++    );
++    HRESULT Serialize(
++        [in] IStream *output_xml_stream,
++        [in, optional] ID2D1SvgElement *subtree
++    );
++    HRESULT Deserialize(
++        [in] IStream *input_xml_stream,
++        [out] ID2D1SvgElement **subtree
++    );
++    HRESULT CreatePaint(
++        [in] D2D1_SVG_PAINT_TYPE paint_type,
++        [in, optional] const D2D1_COLOR_F *color,
++        [in, optional] const WCHAR *id,
++        [out] ID2D1SvgPaint **paint
++    );
++    HRESULT CreateStrokeDashArray(
++        [in, optional] const D2D1_SVG_LENGTH *dashes,
++        [in] UINT32 dashes_count,
++        [out] ID2D1SvgStrokeDashArray **stroke_dash_array
++    );
++    HRESULT CreatePointCollection(
++        [in, optional] const D2D1_POINT_2F *points,
++        [in] UINT32 points_count,
++        [out] ID2D1SvgPointCollection **point_collection
++    );
++    HRESULT CreatePathData(
++        [in, optional] const float *segment_data,
++        [in] UINT32 segment_data_count,
++        [in, optional] const D2D1_SVG_PATH_COMMAND *commands,
++        [in] UINT32 commands_count,
++        [out] ID2D1SvgPathData **path_data
++    );
++}
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -123,6 +123,7 @@
+ 	d2d1effects.idl \
+ 	d2d1effects_1.idl \
+ 	d2d1effects_2.idl \
++	d2d1svg.idl \
+ 	d2dbasetypes.h \
+ 	d2derr.h \
+ 	d3d.h \

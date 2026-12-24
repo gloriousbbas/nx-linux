@@ -1,0 +1,11 @@
+__pycache__/
+*.log
+*.syslog
+config.json
+# Siemens and Microsoft files and your own parts never belong here
+*.zip
+*.msi
+*.cab
+*.exe
+*.dll
+*.prt

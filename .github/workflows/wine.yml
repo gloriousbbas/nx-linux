@@ -1,0 +1,24 @@
+# Compiles the patched Wine on a clean machine and puts it into a draft release. Started by hand.
+# NX itself is not tested here: it needs a Siemens licence. If this run is green, install the archive with
+# nx-linux build --file and try NX with it. Then publish the release and add a line to wine-ready.txt:
+# the two values from the summary and the address of the archive.
+name: wine
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $(bash build-wine.sh --packages)
+      - run: bash build-wine.sh "$RUNNER_TEMP/nx"
+      - run: bash pack-wine.sh "$RUNNER_TEMP/nx" "$RUNNER_TEMP/out" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash  # with pipefail: an error of pack-wine.sh must not get lost in the pipe
+      - run: gh release create "wine-$(bash build-wine.sh --tag)" --draft --title "Wine for nx-linux" --notes "Wine 11.23 with the patches of nx-linux and its source code. nx-linux downloads it by itself." "$RUNNER_TEMP"/out/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Last, so that an error here does not cost another hour of compiling
+      - run: sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri && xvfb-run -a bash tests/wine/run.sh "$RUNNER_TEMP/nx/wine.new"

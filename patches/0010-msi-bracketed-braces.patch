@@ -1,0 +1,45 @@
+Subject: msi: keep braces around text without a property
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+msi: Keep bracketed text that contains a group in braces.
+
+The NX installer writes [{"ProductCode":"{...}","ChannelType":"Main"}] to the
+registry. Wine looked for a property with that name and wrote an empty string,
+which makes NX fail at startup.
+
+--- a/dlls/msi/format.c
++++ b/dlls/msi/format.c
+@@ -616,6 +616,22 @@
+     return replaced;
+ }
+ 
++/* Windows doesn't look for a property when there is a group in braces inside the brackets */
++static BOOL has_group( struct format *format, struct form_str *str )
++{
++    const WCHAR *data = get_formstr_data( format, str );
++    BOOL open = FALSE;
++    int i;
++
++    if (!str->len || wcschr( L"\\~%#!$", data[0] )) return FALSE;
++    for (i = 0; i < str->len; i++)
++    {
++        if (data[i] == '{') open = TRUE;
++        else if (data[i] == '}' && open) return TRUE;
++    }
++    return FALSE;
++}
++
+ static WCHAR *replace_stack_prop( struct format *format, struct stack *values,
+                                   BOOL *propfound, BOOL *nonprop,
+                                   int *oldsize, int *type, int *len )
+@@ -661,7 +677,7 @@
+             *type = format_str_is_number(replaced) ?
+                 FORMAT_NUMBER : FORMAT_LITERAL;
+     }
+-    else if (format->package)
++    else if (format->package && !has_group( format, content ))
+     {
+         replaced = deformat_literal( format, content, propfound, type, len );
+     }

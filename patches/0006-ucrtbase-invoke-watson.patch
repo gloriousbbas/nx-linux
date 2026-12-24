@@ -1,0 +1,41 @@
+Subject: ucrtbase: end the process in _invoke_watson like Windows
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+diff --git a/dlls/msvcrt/errno.c b/dlls/msvcrt/errno.c
+index e011eff..e3a6eba 100644
+--- a/dlls/msvcrt/errno.c
++++ b/dlls/msvcrt/errno.c
+@@ -499,6 +499,18 @@ void CDECL _invalid_parameter_noinfo_noreturn(void)
+     _exit( STATUS_INVALID_CRUNTIME_PARAMETER );
+ }
+ 
++/*********************************************************************
++ * _invoke_watson (UCRTBASE.@)
++ *
++ * Ends the process without running any handlers.
++ */
++void CDECL _invoke_watson(const wchar_t *expr, const wchar_t *func,
++                          const wchar_t *file, unsigned int line, uintptr_t arg)
++{
++    ERR( "%s:%u %s: %s %Ix\n", debugstr_w(file), line, debugstr_w(func), debugstr_w(expr), arg );
++    TerminateProcess( GetCurrentProcess(), STATUS_INVALID_CRUNTIME_PARAMETER );
++}
++
+ /*********************************************************************
+  * _get_invalid_parameter_handler (MSVCR80.@)
+  */
+diff --git a/dlls/ucrtbase/ucrtbase.spec b/dlls/ucrtbase/ucrtbase.spec
+index 25dd65c..b947021 100644
+--- a/dlls/ucrtbase/ucrtbase.spec
++++ b/dlls/ucrtbase/ucrtbase.spec
+@@ -429,7 +429,7 @@
+ @ cdecl _initterm_e(ptr ptr)
+ @ cdecl _invalid_parameter_noinfo()
+ @ cdecl _invalid_parameter_noinfo_noreturn()
+-@ stub _invoke_watson
++@ cdecl _invoke_watson(wstr wstr wstr long long)
+ @ stub _is_exception_typeof
+ @ cdecl _isalnum_l(long ptr)
+ @ cdecl _isalpha_l(long ptr)

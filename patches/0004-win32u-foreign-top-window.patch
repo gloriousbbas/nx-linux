@@ -1,0 +1,80 @@
+Subject: win32u: keep the visible region right inside windows of other processes
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+The pages of NX are WebView2 windows of msedgewebview2.exe inside a window of NX.
+When NX moves, resizes or hides its window, the other process does not learn
+that the visible region of its device contexts has changed. It went on drawing
+with the old one, so parts of the page stayed empty or appeared in the wrong
+place.
+
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -43,6 +43,7 @@
+     HWND        hwnd;
+     HRGN        clip_rgn;
+     UINT        flags;
++    BOOL        foreign;       /* the top window belongs to another process */
+     LONG        count;         /* usage count; 0 or 1 for cache DCEs, always 1 for window DCEs,
+                                   always >= 1 for class DCEs */
+ };
+@@ -828,8 +829,11 @@
+     DWORD paint_flags = 0;
+     size_t size = 256;
+     RECT win_rect, top_rect;
++    BOOL foreign;
+     WND *win;
+ 
++    dce->foreign = FALSE;  /* the driver calls update_dc again */
++
+     /* don't clip siblings if using parent clip region */
+     if (flags & DCX_PARENTCLIP) flags &= ~DCX_CLIPSIBLINGS;
+ 
+@@ -864,6 +868,7 @@
+     } while (status == STATUS_BUFFER_OVERFLOW);
+ 
+     if (status || !vis_rgn) return;
++    foreign = is_current_process_window( dce->hwnd ) && !is_current_process_window( top_win );
+ 
+     if (dce->clip_rgn) NtGdiCombineRgn( vis_rgn, vis_rgn, dce->clip_rgn,
+                                         (flags & DCX_INTERSECTRGN) ? RGN_AND : RGN_DIFF );
+@@ -901,6 +906,7 @@
+         SetRectEmpty( &top_rect );
+         set_visible_region( dce->hdc, vis_rgn, &win_rect, &top_rect, NULL, dpi, scale );
+     }
++    dce->foreign = foreign;
+ }
+ 
+ /***********************************************************************
+@@ -916,6 +922,7 @@
+     if (dce->clip_rgn) NtGdiDeleteObjectApp( dce->clip_rgn );
+     dce->clip_rgn = 0;
+     dce->hwnd     = 0;
++    dce->foreign  = FALSE;
+     dce->flags   &= DCX_CACHE;
+ }
+ 
+@@ -965,10 +972,13 @@
+  * Make sure the DC vis region is up to date.
+  * This function may need user lock so the GDI lock should _not_
+  * be held when calling it.
++ *
++ * When another process moves, resizes or hides one of the parent windows, nobody marks our DCs
++ * as dirty. If the top window is not ours, the region has to be fetched every time.
+  */
+ void update_dc( DC *dc )
+ {
+-    if (!dc->dirty) return;
++    if (!dc->dirty && !(dc->dce && dc->dce->foreign && dc->dce->count)) return;
+     dc->dirty = 0;
+     if (dc->dce)
+     {
+@@ -996,6 +1006,7 @@
+     dce->hwnd      = 0;
+     dce->clip_rgn  = 0;
+     dce->flags     = 0;
++    dce->foreign   = FALSE;
+     dce->count     = 1;
+ 
+     set_dc_dce( dce->hdc, dce );

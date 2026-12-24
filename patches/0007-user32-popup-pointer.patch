@@ -1,0 +1,130 @@
+Subject: user32: add CalculatePopupWindowPosition and SkipPointerFrameMessages
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+diff --git a/dlls/user32/menu.c b/dlls/user32/menu.c
+index 3186754..f87445e 100644
+--- a/dlls/user32/menu.c
++++ b/dlls/user32/menu.c
+@@ -894,6 +894,78 @@ DWORD WINAPI CalcMenuBar(HWND hwnd, DWORD left, DWORD right, DWORD top, RECT *re
+ }
+ 
+ 
++/**********************************************************************
++ *      CalculatePopupWindowPosition     (USER32.@)
++ *
++ * Places a popup next to an anchor point, keeps it on the monitor and, if
++ * possible, out of the exclude rectangle.
++ */
++BOOL WINAPI CalculatePopupWindowPosition( const POINT *anchor, const SIZE *size, UINT flags,
++                                          RECT *exclude, RECT *popup )
++{
++    MONITORINFO info = { .cbSize = sizeof(info) };
++    RECT area, tmp;
++    int x, y, i;
++
++    TRACE( "anchor %p, size %p, flags %#x, exclude %p, popup %p\n", anchor, size, flags, exclude, popup );
++
++    if (!anchor || !size || !popup)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!GetMonitorInfoW( MonitorFromPoint( *anchor, MONITOR_DEFAULTTONEAREST ), &info )) return FALSE;
++    area = (flags & TPM_WORKAREA) ? info.rcWork : info.rcMonitor;
++
++    x = anchor->x;
++    y = anchor->y;
++    if (flags & TPM_CENTERALIGN) x -= size->cx / 2;
++    else if (flags & TPM_RIGHTALIGN) x -= size->cx;
++    if (flags & TPM_VCENTERALIGN) y -= size->cy / 2;
++    else if (flags & TPM_BOTTOMALIGN) y -= size->cy;
++
++    x = max( area.left, min( x, area.right - size->cx ));
++    y = max( area.top, min( y, area.bottom - size->cy ));
++    SetRect( popup, x, y, x + size->cx, y + size->cy );
++
++    if (!exclude || !IntersectRect( &tmp, popup, exclude )) return TRUE;
++
++    /* TPM_VERTICAL prefers a place above or below, otherwise left or right */
++    for (i = 0; i < 2; i++)
++    {
++        if (!(flags & TPM_VERTICAL) == !i)
++        {
++            if (exclude->right + size->cx <= area.right) x = exclude->right;
++            else if (exclude->left - size->cx >= area.left) x = exclude->left - size->cx;
++            else continue;
++            SetRect( popup, x, y, x + size->cx, y + size->cy );
++        }
++        else
++        {
++            if (exclude->bottom + size->cy <= area.bottom) y = exclude->bottom;
++            else if (exclude->top - size->cy >= area.top) y = exclude->top - size->cy;
++            else continue;
++            SetRect( popup, x, y, x + size->cx, y + size->cy );
++        }
++        break;
++    }
++    return TRUE;
++}
++
++
++/**********************************************************************
++ *      SkipPointerFrameMessages     (USER32.@)
++ *
++ * Wine sends every pointer message on its own, so there is no frame with
++ * further messages that would have to be dropped.
++ */
++BOOL WINAPI SkipPointerFrameMessages( UINT32 id )
++{
++    TRACE( "id %u\n", id );
++    return TRUE;
++}
++
++
+ /**********************************************************************
+  *      TranslateAcceleratorA     (USER32.@)
+  *      TranslateAccelerator      (USER32.@)
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+index 241b400..6d7bfe7 100644
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -244,7 +244,7 @@
+ # @ stub BuildReasonArray
+ @ stdcall CalcChildScroll(long long)
+ @ stdcall CalcMenuBar(long long long long ptr) CalcMenuBar
+-# @ stub CalculatePopupWindowPosition
++@ stdcall CalculatePopupWindowPosition(ptr ptr long ptr ptr)
+ @ stdcall CallMsgFilter(ptr long) NtUserCallMsgFilter
+ @ stdcall CallMsgFilterA(ptr long) NtUserCallMsgFilter
+ @ stdcall CallMsgFilterW(ptr long) NtUserCallMsgFilter
+@@ -1139,7 +1139,7 @@
+ @ stdcall ShutdownBlockReasonDestroy(long)
+ # @ stub ShutdownBlockReasonQuery
+ # @ stub SignalRedirectionStartComplete
+-# @ stub SkipPointerFrameMessages
++@ stdcall SkipPointerFrameMessages(long)
+ # @ stub SoftModalMessageBox
+ # @ stub SoundSentry
+ @ stdcall SubtractRect(ptr ptr ptr)
+diff --git a/include/winuser.h b/include/winuser.h
+index d613dcc..cbe8e86 100644
+--- a/include/winuser.h
++++ b/include/winuser.h
+@@ -1653,6 +1653,7 @@ typedef struct tagACCEL
+ #define TPM_VERNEGANIMATION 0x2000
+ #define TPM_NOANIMATION     0x4000
+ #define TPM_LAYOUTRTL       0x8000
++#define TPM_WORKAREA        0x10000
+ 
+ typedef struct tagTPMPARAMS
+ {
+@@ -3916,6 +3917,7 @@ WINUSERAPI LONG        WINAPI BroadcastSystemMessageExA(DWORD,LPDWORD,UINT,WPARA
+ WINUSERAPI LONG        WINAPI BroadcastSystemMessageExW(DWORD,LPDWORD,UINT,WPARAM,LPARAM,PBSMINFO);
+ #define                       BroadcastSystemMessageEx WINELIB_NAME_AW(BroadcastSystemMessageEx)
+ WINUSERAPI void        WINAPI CalcChildScroll(HWND, INT);
++WINUSERAPI BOOL        WINAPI CalculatePopupWindowPosition(const POINT*,const SIZE*,UINT,RECT*,RECT*);
+ WINUSERAPI BOOL        WINAPI CallMsgFilterA(LPMSG,INT);
+ WINUSERAPI BOOL        WINAPI CallMsgFilterW(LPMSG,INT);
+ #define                       CallMsgFilter WINELIB_NAME_AW(CallMsgFilter)

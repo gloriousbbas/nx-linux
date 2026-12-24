@@ -1,0 +1,37 @@
+Subject: ole32: do not touch the drop target of another process
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+ole32: Don't revoke drop targets of windows from other processes.
+
+NX calls RevokeDragDrop() on the WebView2 window, which belongs to
+msedgewebview2.exe. Wine took the IDropTarget pointer of that process and
+called Release() on it, which crashed NX. RegisterDragDrop() already checks the
+process.
+
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -627,6 +627,7 @@
+  */
+ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+ {
++  DWORD pid = 0;
+   HANDLE map;
+   IStream *stream;
+   IDropTarget *drop_target;
+@@ -640,6 +641,14 @@
+     return DRAGDROP_E_INVALIDHWND;
+   }
+ 
++  /* the drop target pointer is only valid in the process that registered it */
++  GetWindowThreadProcessId(hwnd, &pid);
++  if (pid != GetCurrentProcessId())
++  {
++    WARN("window %p belongs to another process\n", hwnd);
++    return DRAGDROP_E_INVALIDHWND;
++  }
++
+   /* no registration data */
+   if (!(map = get_droptarget_handle(hwnd)))
+     return DRAGDROP_E_NOTREGISTERED;

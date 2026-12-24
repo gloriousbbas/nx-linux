@@ -1,0 +1,58 @@
+Subject: httpapi: add HttpShutdownRequestQueue
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+diff --git a/dlls/httpapi/httpapi.spec b/dlls/httpapi/httpapi.spec
+index 7a5f275..c69250f 100644
+--- a/dlls/httpapi/httpapi.spec
++++ b/dlls/httpapi/httpapi.spec
+@@ -30,7 +30,7 @@
+ @ stdcall HttpSetServerSessionProperty(int64 long ptr long)
+ @ stdcall HttpSetServiceConfiguration(ptr long ptr long ptr)
+ @ stdcall HttpSetUrlGroupProperty(int64 long ptr long)
+-@ stub HttpShutdownRequestQueue
++@ stdcall HttpShutdownRequestQueue(ptr)
+ @ stdcall HttpTerminate(long ptr)
+ @ stub HttpWaitForDemandStart
+ @ stub HttpWaitForDisconnect
+diff --git a/dlls/httpapi/httpapi_main.c b/dlls/httpapi/httpapi_main.c
+index 28d67c9..dcef5f1 100644
+--- a/dlls/httpapi/httpapi_main.c
++++ b/dlls/httpapi/httpapi_main.c
+@@ -858,6 +858,23 @@ ULONG WINAPI HttpCloseRequestQueue(HANDLE handle)
+     return ERROR_SUCCESS;
+ }
+ 
++/***********************************************************************
++ *        HttpShutdownRequestQueue     (HTTPAPI.@)
++ *
++ * Wakes up every thread that waits in HttpReceiveHttpRequest() or
++ * HttpReceiveRequestEntityBody() on this queue, so that the caller can stop
++ * its worker threads before it closes the queue.
++ */
++ULONG WINAPI HttpShutdownRequestQueue(HANDLE queue)
++{
++    TRACE("queue %p.\n", queue);
++
++    /* FIXME: Requests issued after this call should fail as well. */
++    if (!CancelIoEx(queue, NULL) && GetLastError() != ERROR_NOT_FOUND)
++        return GetLastError();
++    return ERROR_SUCCESS;
++}
++
+ /***********************************************************************
+  *        HttpSetRequestQueueProperty     (HTTPAPI.@)
+  */
+diff --git a/include/http.h b/include/http.h
+index 5a45f8f..86eef22 100644
+--- a/include/http.h
++++ b/include/http.h
+@@ -477,6 +477,7 @@ HTTPAPI_LINKAGE ULONG WINAPI HttpCreateServerSession(HTTPAPI_VERSION,PHTTP_SERVE
+ HTTPAPI_LINKAGE ULONG WINAPI HttpCreateUrlGroup(HTTP_SERVER_SESSION_ID session_id, HTTP_URL_GROUP_ID *group_id, ULONG reserved);
+ HTTPAPI_LINKAGE ULONG WINAPI HttpDeleteServiceConfiguration(HANDLE,HTTP_SERVICE_CONFIG_ID,PVOID,ULONG,LPOVERLAPPED);
+ HTTPAPI_LINKAGE ULONG WINAPI HttpInitialize(HTTPAPI_VERSION version, ULONG flags, void *reserved);
++HTTPAPI_LINKAGE ULONG WINAPI HttpShutdownRequestQueue(HANDLE queue);
+ HTTPAPI_LINKAGE ULONG WINAPI HttpTerminate(ULONG flags, void *reserved);
+ HTTPAPI_LINKAGE ULONG WINAPI HttpQueryServiceConfiguration(HANDLE,HTTP_SERVICE_CONFIG_ID,PVOID,ULONG,PVOID,ULONG,PULONG,LPOVERLAPPED);
+ HTTPAPI_LINKAGE ULONG WINAPI HttpReceiveHttpRequest(HANDLE queue, HTTP_REQUEST_ID id, ULONG flags, HTTP_REQUEST *request, ULONG size, ULONG *ret_size, OVERLAPPED *ovl);

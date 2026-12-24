@@ -1,0 +1,516 @@
+Subject: msi: speed up tables and joins of large packages
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+msi: Find components, files, folders and table rows by key instead of by scanning.
+
+The NX installer has 211052 files, 203458 file hashes, 18864 components and
+12960 folders. Wine compared every file with every hash, which takes hours.
+Results and their order stay the same.
+
+--- a/dlls/msi/action.c
++++ b/dlls/msi/action.c
+@@ -554,13 +554,8 @@
+ 
+ MSICOMPONENT *msi_get_loaded_component( MSIPACKAGE *package, const WCHAR *Component )
+ {
+-    MSICOMPONENT *comp;
+-
+-    LIST_FOR_EACH_ENTRY( comp, &package->components, MSICOMPONENT, entry )
+-    {
+-        if (!wcscmp( Component, comp->Component )) return comp;
+-    }
+-    return NULL;
++    struct rb_entry *entry = rb_get( &package->component_tree, Component );
++    return entry ? RB_ENTRY_VALUE( entry, MSICOMPONENT, tree_entry ) : NULL;
+ }
+ 
+ MSIFEATURE *msi_get_loaded_feature(MSIPACKAGE* package, const WCHAR *Feature )
+@@ -576,24 +571,14 @@
+ 
+ MSIFILE *msi_get_loaded_file( MSIPACKAGE *package, const WCHAR *key )
+ {
+-    MSIFILE *file;
+-
+-    LIST_FOR_EACH_ENTRY( file, &package->files, MSIFILE, entry )
+-    {
+-        if (!wcscmp( key, file->File )) return file;
+-    }
+-    return NULL;
++    struct rb_entry *entry = rb_get( &package->file_tree, key );
++    return entry ? RB_ENTRY_VALUE( entry, MSIFILE, tree_entry ) : NULL;
+ }
+ 
+ MSIFOLDER *msi_get_loaded_folder( MSIPACKAGE *package, const WCHAR *dir )
+ {
+-    MSIFOLDER *folder;
+-
+-    LIST_FOR_EACH_ENTRY( folder, &package->folders, MSIFOLDER, entry )
+-    {
+-        if (!wcscmp( dir, folder->Directory )) return folder;
+-    }
+-    return NULL;
++    struct rb_entry *entry = rb_get( &package->folder_tree, dir );
++    return entry ? RB_ENTRY_VALUE( entry, MSIFOLDER, tree_entry ) : NULL;
+ }
+ 
+ void msi_ui_progress( MSIPACKAGE *package, int a, int b, int c, int d )
+@@ -792,6 +777,7 @@
+ 
+     /* fill in the data */
+     comp->Component = msi_dup_record_field( row, 1 );
++    rb_put( &package->component_tree, comp->Component, &comp->tree_entry );
+ 
+     TRACE("Loading Component %s\n", debugstr_w(comp->Component));
+ 
+@@ -1095,6 +1081,7 @@
+     TRACE("File loaded (file %s sequence %u)\n", debugstr_w(file->File), file->Sequence);
+ 
+     list_add_tail( &package->files, &file->entry );
++    rb_put( &package->file_tree, file->File, &file->tree_entry );
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -1330,6 +1317,7 @@
+     load_folder_persistence( package, folder );
+ 
+     list_add_tail( &package->folders, &folder->entry );
++    rb_put( &package->folder_tree, folder->Directory, &folder->tree_entry );
+     return ERROR_SUCCESS;
+ }
+ 
+--- a/dlls/msi/files.c
++++ b/dlls/msi/files.c
+@@ -507,6 +507,10 @@
+ {
+     MSIFILE *file;
+ 
++    /* the name normally matches the key exactly */
++    if ((file = msi_get_loaded_file( package, filename )) &&
++        file->disk_id == disk_id && file->state != msifs_installed) return file;
++
+     LIST_FOR_EACH_ENTRY( file, &package->files, MSIFILE, entry )
+     {
+         if (file->disk_id == disk_id &&
+--- a/dlls/msi/msipriv.h
++++ b/dlls/msi/msipriv.h
+@@ -36,6 +36,7 @@
+ #include "winnls.h"
+ #include "winver.h"
+ #include "wine/list.h"
++#include "wine/rbtree.h"
+ #include "wine/debug.h"
+ 
+ #include "msiserver.h"
+@@ -349,6 +350,14 @@
+      * drop - drops the table from the database
+      */
+     UINT (*drop)( struct tagMSIVIEW *view );
++
++    /*
++     * find_row - finds the next row that may hold a string, starting after row
++     *
++     * Optional. The first call passes ~0u in row. Rows come in ascending order,
++     * and may hold a different string with the same hash.
++     */
++    UINT (*find_row)( struct tagMSIVIEW *view, UINT col, const WCHAR *str, UINT *row );
+ } MSIVIEWOPS;
+ 
+ struct tagMSIVIEW
+@@ -422,6 +431,9 @@
+     struct list binaries;
+     struct list cabinet_streams;
+     struct list drlocators;
++    struct rb_tree component_tree;
++    struct rb_tree file_tree;
++    struct rb_tree folder_tree;
+     LPWSTR ActionFormat;
+     LPWSTR LastAction;
+     LPWSTR LastActionTemplate;
+@@ -527,6 +539,7 @@
+ typedef struct tagMSICOMPONENT
+ {
+     struct list entry;
++    struct rb_entry tree_entry;
+     LPWSTR Component;
+     LPWSTR ComponentId;
+     LPWSTR Directory;
+@@ -578,6 +591,7 @@
+ typedef struct tagMSIFOLDER
+ {
+     struct list entry;
++    struct rb_entry tree_entry;
+     struct list children;
+     LPWSTR Directory;
+     LPWSTR Parent;
+@@ -609,6 +623,7 @@
+ typedef struct tagMSIFILE
+ {
+     struct list entry;
++    struct rb_entry tree_entry;
+     LPWSTR File;
+     MSICOMPONENT *Component;
+     LPWSTR FileName;
+--- a/dlls/msi/package.c
++++ b/dlls/msi/package.c
+@@ -914,6 +914,21 @@
+     }
+ }
+ 
++static int compare_component( const void *key, const struct rb_entry *entry )
++{
++    return wcscmp( key, RB_ENTRY_VALUE( entry, MSICOMPONENT, tree_entry )->Component );
++}
++
++static int compare_file( const void *key, const struct rb_entry *entry )
++{
++    return wcscmp( key, RB_ENTRY_VALUE( entry, MSIFILE, tree_entry )->File );
++}
++
++static int compare_folder( const void *key, const struct rb_entry *entry )
++{
++    return wcscmp( key, RB_ENTRY_VALUE( entry, MSIFOLDER, tree_entry )->Directory );
++}
++
+ static MSIPACKAGE *alloc_package( void )
+ {
+     MSIPACKAGE *package;
+@@ -941,6 +956,9 @@
+         list_init( &package->binaries );
+         list_init( &package->cabinet_streams );
+         list_init( &package->drlocators );
++        rb_init( &package->component_tree, compare_component );
++        rb_init( &package->file_tree, compare_file );
++        rb_init( &package->folder_tree, compare_folder );
+     }
+ 
+     return package;
+--- a/dlls/msi/table.c
++++ b/dlls/msi/table.c
+@@ -57,6 +57,20 @@
+     struct column_hash_entry **hash_table;
+ };
+ 
++/* finds the rows that hold a string without looking at every row */
++struct column_index
++{
++    struct column_index *next;
++    UINT col;
++    UINT row_count;
++    UINT size;    /* number of hash values, a power of two */
++    UINT rows[1]; /* first row for each hash value, then the next row for each row */
++};
++
++/* don't index tables that are small or change between searches */
++#define INDEX_MIN_ROWS  64
++#define INDEX_MIN_SCANS 4
++
+ struct tagMSITABLE
+ {
+     BYTE **data;
+@@ -67,6 +81,8 @@
+     UINT col_count;
+     MSICONDITION persistent;
+     LONG ref_count;
++    struct column_index *indexes;
++    UINT scans;
+     WCHAR name[1];
+ };
+ 
+@@ -361,9 +377,28 @@
+     for (i = 0; i < count; i++) free( colinfo[i].hash_table );
+ }
+ 
++/* has to be called when a column changes, or with 0 when rows or columns come or go */
++static void free_indexes( MSITABLE *table, UINT col )
++{
++    struct column_index *index, **ptr = &table->indexes;
++
++    while ((index = *ptr))
++    {
++        if (col && index->col != col)
++        {
++            ptr = &index->next;
++            continue;
++        }
++        *ptr = index->next;
++        free( index );
++        table->scans = 0;
++    }
++}
++
+ static void free_table( MSITABLE *table )
+ {
+     UINT i;
++    free_indexes( table, 0 );
+     for( i=0; i<table->row_count; i++ )
+         free( table->data[i] );
+     free( table->data );
+@@ -620,6 +655,8 @@
+     table->colinfo = NULL;
+     table->col_count = 0;
+     table->persistent = MSICONDITION_TRUE;
++    table->indexes = NULL;
++    table->scans = 0;
+     lstrcpyW( table->name, name );
+ 
+     if (!wcscmp( name, L"_Tables" ) || !wcscmp( name, L"_Columns" ))
+@@ -756,6 +793,8 @@
+     table->colinfo = NULL;
+     table->col_count = 0;
+     table->persistent = persistent;
++    table->indexes = NULL;
++    table->scans = 0;
+     lstrcpyW( table->name, name );
+ 
+     if( hold )
+@@ -964,6 +1003,7 @@
+ 
+     if (!(table = find_cached_table( db, name ))) return;
+     old_count = table->col_count;
++    free_indexes( table, 0 );
+     free_colinfo( table->colinfo, table->col_count );
+     free( table->colinfo );
+     table->colinfo = NULL;
+@@ -1202,6 +1242,7 @@
+ 
+     free( tv->columns[col-1].hash_table );
+     tv->columns[col-1].hash_table = NULL;
++    free_indexes( tv->table, col );
+ 
+     n = bytes_per_column( tv->db, &tv->columns[col - 1], LONG_STR_BYTES );
+     if ( n != 2 && n != 3 && n != 4 )
+@@ -1515,6 +1556,8 @@
+     if( !row )
+         return ERROR_NOT_ENOUGH_MEMORY;
+ 
++    free_indexes( tv->table, 0 );
++
+     row_count = &tv->table->row_count;
+     data_ptr = &tv->table->data;
+     data_persist_ptr = &tv->table->data_persistent;
+@@ -1799,6 +1842,8 @@
+     num_rows = tv->table->row_count;
+     tv->table->row_count--;
+ 
++    free_indexes( tv->table, 0 );
++
+     /* reset the hash tables */
+     for (i = 0; i < tv->num_cols; i++)
+     {
+@@ -1988,6 +2033,7 @@
+     if (tv->table->colinfo[number-1].type & MSITYPE_TEMPORARY)
+     {
+         UINT size = tv->table->colinfo[number-1].offset;
++        free_indexes( tv->table, 0 );
+         tv->table->col_count--;
+         tv->table->colinfo = realloc(tv->table->colinfo, sizeof(*tv->table->colinfo) * tv->table->col_count);
+ 
+@@ -2088,6 +2134,7 @@
+     if (!colinfo)
+         return ERROR_OUTOFMEMORY;
+     tv->table->colinfo = colinfo;
++    free_indexes( tv->table, 0 );
+ 
+     r = msi_string2id( tv->db->strings, tv->name, -1, &table_id );
+     if (r != ERROR_SUCCESS)
+@@ -2206,6 +2253,74 @@
+     return r;
+ }
+ 
++static UINT hash_string( const WCHAR *str )
++{
++    UINT hash = 2166136261u;
++
++    /* a string that isn't there compares equal to an empty one */
++    if (str) while (*str) hash = (hash ^ *str++) * 16777619;
++    return hash ^ (hash >> 15);
++}
++
++static struct column_index *get_index( struct table_view *tv, UINT col )
++{
++    MSITABLE *table = tv->table;
++    struct column_index *index;
++    UINT i, id, size, *head;
++
++    for (index = table->indexes; index; index = index->next)
++    {
++        if (index->col == col && index->row_count == table->row_count) return index;
++    }
++
++    if (table->row_count < INDEX_MIN_ROWS || ++table->scans < INDEX_MIN_SCANS) return NULL;
++
++    for (size = INDEX_MIN_ROWS; size < table->row_count && size < 0x1000000; size *= 2) ;
++    if (!(index = malloc( offsetof( struct column_index, rows[(SIZE_T)size + table->row_count] ) ))) return NULL;
++    index->col = col;
++    index->row_count = table->row_count;
++    index->size = size;
++    memset( index->rows, 0xff, size * sizeof(*index->rows) );
++
++    /* go backwards to list the rows with the same hash in ascending order */
++    for (i = table->row_count; i--;)
++    {
++        if (TABLE_fetch_int( &tv->view, i, col, &id ))
++        {
++            free( index );
++            return NULL;
++        }
++        head = &index->rows[hash_string( msi_string_lookup( tv->db->strings, id, NULL ) ) & (size - 1)];
++        index->rows[size + i] = *head;
++        *head = i;
++    }
++
++    TRACE( "indexed column %u of %s, %u rows\n", col, debugstr_w(table->name), table->row_count );
++    index->next = table->indexes;
++    table->indexes = index;
++    return index;
++}
++
++static UINT TABLE_find_row( struct tagMSIVIEW *view, UINT col, const WCHAR *str, UINT *row )
++{
++    struct table_view *tv = (struct table_view *)view;
++    struct column_index *index;
++    UINT next;
++
++    if (!tv->table || !col || col > tv->num_cols || !(tv->columns[col - 1].type & MSITYPE_STRING) ||
++        MSITYPE_IS_BINARY( tv->columns[col - 1].type ))
++        return ERROR_INVALID_PARAMETER;
++
++    if (!(index = get_index( tv, col ))) return ERROR_CALL_NOT_IMPLEMENTED;
++
++    if (*row == ~0u) next = index->rows[hash_string( str ) & (index->size - 1)];
++    else next = index->rows[index->size + *row];
++    if (next == ~0u) return ERROR_NO_MORE_ITEMS;
++
++    *row = next;
++    return ERROR_SUCCESS;
++}
++
+ static const MSIVIEWOPS table_ops =
+ {
+     TABLE_fetch_int,
+@@ -2227,6 +2342,7 @@
+     TABLE_add_column,
+     NULL,
+     TABLE_drop,
++    TABLE_find_row,
+ };
+ 
+ UINT TABLE_CreateView( MSIDATABASE *db, LPCWSTR name, MSIVIEW **view )
+--- a/dlls/msi/where.c
++++ b/dlls/msi/where.c
+@@ -647,16 +647,100 @@
+     return ERROR_SUCCESS;
+ }
+ 
++static UINT count_wildcards( const struct expr *expr )
++{
++    switch (expr->type)
++    {
++    case EXPR_WILDCARD:
++        return 1;
++    case EXPR_COMPLEX:
++    case EXPR_STRCMP:
++        return count_wildcards( expr->u.expr.left ) + count_wildcards( expr->u.expr.right );
++    default:
++        return 0;
++    }
++}
++
++/* get a string that doesn't depend on the row of the table that is being searched */
++static BOOL get_known_string( MSIWHEREVIEW *wv, const UINT rows[], const struct expr *expr,
++                              const MSIRECORD *record, UINT wildcards, const WCHAR **str )
++{
++    UINT val;
++
++    switch (expr->type)
++    {
++    case EXPR_SVAL:
++        *str = expr->u.sval;
++        return TRUE;
++    case EXPR_WILDCARD:
++        /* with several tables the number of evaluated wildcards varies */
++        if (!record || wv->table_count != 1) return FALSE;
++        *str = MSI_RecordGetString( record, wildcards + 1 );
++        return TRUE;
++    case EXPR_COL_NUMBER_STRING:
++        if (expr_fetch_value( &expr->u.column, rows, &val )) return FALSE;
++        *str = msi_string_lookup( wv->db->strings, val, NULL );
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++/* find a column that has to hold a known string in every matching row, returns 0 if there is none */
++static UINT find_key_column( MSIWHEREVIEW *wv, const UINT rows[], const struct expr *cond,
++                             const struct join_table *table, const MSIRECORD *record,
++                             UINT wildcards, const WCHAR **str )
++{
++    const struct expr *left, *right;
++    UINT col;
++
++    if (!cond || (cond->type != EXPR_COMPLEX && cond->type != EXPR_STRCMP)) return 0;
++    left = cond->u.expr.left;
++    right = cond->u.expr.right;
++
++    if (cond->type == EXPR_COMPLEX)
++    {
++        if (cond->u.expr.op != OP_AND) return 0;
++        if ((col = find_key_column( wv, rows, left, table, record, wildcards, str ))) return col;
++        return find_key_column( wv, rows, right, table, record, wildcards + count_wildcards( left ), str );
++    }
++
++    if (cond->u.expr.op != OP_EQ) return 0;
++    if (left->type == EXPR_COL_NUMBER_STRING && left->u.column.parsed.table == table &&
++        get_known_string( wv, rows, right, record, wildcards, str ))
++        return left->u.column.parsed.column;
++    if (right->type == EXPR_COL_NUMBER_STRING && right->u.column.parsed.table == table &&
++        get_known_string( wv, rows, left, record, wildcards, str ))
++        return right->u.column.parsed.column;
++    return 0;
++}
++
+ static UINT check_condition( MSIWHEREVIEW *wv, MSIRECORD *record, struct join_table **tables,
+                              UINT table_rows[] )
+ {
+-    UINT r = ERROR_FUNCTION_FAILED;
++    UINT r = ERROR_FUNCTION_FAILED, col = 0, *row = &table_rows[(*tables)->table_index];
++    MSIVIEW *view = (*tables)->view;
++    const WCHAR *str = NULL;
+     INT val;
+ 
+-    for (table_rows[(*tables)->table_index] = 0;
+-         table_rows[(*tables)->table_index] < (*tables)->row_count;
+-         table_rows[(*tables)->table_index]++)
++    *row = INVALID_ROW_INDEX;
++    if (view->ops->find_row)
++        col = find_key_column( wv, table_rows, wv->cond, *tables, record, 0, &str );
++
++    for (;;)
+     {
++        if (col)
++        {
++            r = view->ops->find_row( view, col, str, row );
++            if (r == ERROR_NO_MORE_ITEMS)
++            {
++                r = ERROR_SUCCESS;
++                break;
++            }
++            if (r != ERROR_SUCCESS) col = 0; /* no index, check every row */
++        }
++        if (!col && ++*row >= (*tables)->row_count) break;
++
+         val = 0;
+         wv->rec_index = 0;
+         r = WHERE_evaluate( wv, table_rows, wv->cond, &val, record );
+@@ -678,7 +762,7 @@
+             }
+         }
+     }
+-    table_rows[(*tables)->table_index] = INVALID_ROW_INDEX;
++    *row = INVALID_ROW_INDEX;
+     return r;
+ }
+ 

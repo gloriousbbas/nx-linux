@@ -1,0 +1,277 @@
+Subject: dssenh: import version 3 DSA keys, add CPGetKeyParam and CPSetKeyParam
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Based on https://github.com/V-Conet/wine4ug (MIT licence stated in its README).
+The import of version 3 key blobs was rewritten on 2026-12-23 to follow the documented layout.
+
+--- a/dlls/dssenh/dssenh.spec
++++ b/dlls/dssenh/dssenh.spec
+@@ -11,7 +11,7 @@
+ @ stdcall CPGenKey(ptr long long ptr)
+ @ stdcall CPGenRandom(ptr long ptr)
+ @ stdcall CPGetHashParam(ptr ptr long ptr ptr long)
+-@ stub CPGetKeyParam
++@ stdcall CPGetKeyParam(ptr ptr long ptr ptr long)
+ @ stdcall CPGetProvParam(ptr long ptr ptr long)
+ @ stdcall CPGetUserKey(ptr long ptr)
+ @ stdcall CPHashData(ptr ptr ptr long long)
+--- a/dlls/dssenh/main.c
++++ b/dlls/dssenh/main.c
+@@ -35,6 +35,8 @@
+ 
+ #define MAGIC_DSS1 ('D' | ('S' << 8) | ('S' << 16) | ('1' << 24))
+ #define MAGIC_DSS2 ('D' | ('S' << 8) | ('S' << 16) | ('2' << 24))
++#define MAGIC_DSS3 ('D' | ('S' << 8) | ('S' << 16) | ('3' << 24))
++#define MAGIC_DSS4 ('D' | ('S' << 8) | ('S' << 16) | ('4' << 24))
+ 
+ #define MAGIC_KEY (('K' << 24) | ('E' << 16) | ('Y' << 8) | '0')
+ struct key
+@@ -239,21 +241,59 @@
+     const BLOBHEADER *hdr = (const BLOBHEADER *)input;
+     const DSSPUBKEY *dsskey = (const DSSPUBKEY *)(hdr + 1);
+     UINT32 priv_size = 0, pub_size = 0, set_flags = SYMCRYPT_FLAG_KEY_NO_FIPS | SYMCRYPT_FLAG_DLKEY_DSA;
+-    const UCHAR *prime_p, *prime_q, *generator, *pub = NULL, *priv = NULL, *seed, *count;
+-    ULONG size, key_size;
++    const UCHAR *prime_p, *prime_q, *generator, *pub = NULL, *priv = NULL, *seed;
++    ULONG key_size, counter;
++    BOOL is_private;
+     struct key *key;
+ 
+-    if (input_len < sizeof(*hdr)) return NULL;
++    if (input_len < sizeof(*hdr) + sizeof(*dsskey)) return NULL;
+     if (hdr->bType != PRIVATEKEYBLOB && hdr->bType != PUBLICKEYBLOB) return NULL;
+-    if (hdr->bVersion != 2 || (hdr->aiKeyAlg != CALG_DSS_SIGN && hdr->aiKeyAlg != CALG_DH_SF)) return NULL;
+-
+-    size = sizeof(*hdr) + sizeof(*dsskey);
+-    if (input_len < size || dsskey->bitlen & 0xf) return NULL;
++    if (hdr->aiKeyAlg != CALG_DSS_SIGN && hdr->aiKeyAlg != CALG_DH_SF) return NULL;
++    /* the length of P is at the same offset in all versions */
++    if (dsskey->bitlen & 0xf || dsskey->bitlen > 16384) return NULL;
+ 
++    is_private = hdr->bType == PRIVATEKEYBLOB;
+     key_size = dsskey->bitlen / 8;
+-    size += key_size * 2 /* p and g */+ 20 /* q */ + 4 /* count */ + 20 /* seed */;
+-    size += (hdr->bType == PRIVATEKEYBLOB ? 20 /* x */ : key_size /* y */);
+-    if (input_len != size) return NULL;
++
++    if (hdr->bVersion == 2)
++    {
++        /* P, Q, G, then X or Y, counter and seed */
++        if (input_len != sizeof(*hdr) + sizeof(*dsskey) + key_size * 2 + 20 + (is_private ? 20 : key_size) + 4 + 20)
++            return NULL;
++
++        prime_p = (const UCHAR *)(dsskey + 1);
++        prime_q = prime_p + key_size;
++        generator = prime_q + 20;
++        priv = pub = generator + key_size;
++        memcpy( &counter, pub + (is_private ? 20 : key_size), sizeof(counter) );
++        seed = pub + (is_private ? 20 : key_size) + 4;
++    }
++    else if (hdr->bVersion == 3)
++    {
++        /* DSSPUBKEY_VER3 or DSSPRIVKEY_VER3, then P, Q, G, J, Y and for private keys X */
++        const DSSPUBKEY_VER3 *pub3 = (const DSSPUBKEY_VER3 *)(hdr + 1);
++        const DSSPRIVKEY_VER3 *priv3 = (const DSSPRIVKEY_VER3 *)(hdr + 1);
++        const DSSSEED *dss_seed;
++        ULONG header_size = is_private ? sizeof(*priv3) : sizeof(*pub3);
++
++        if (input_len < sizeof(*hdr) + header_size) return NULL;
++        if (pub3->magic != (is_private ? MAGIC_DSS4 : MAGIC_DSS3)) return NULL;
++        /* the rest of this provider only handles a Q and X of 160 bits */
++        if (pub3->bitlenQ != 160 || (is_private && priv3->bitlenX != 160)) return NULL;
++        if (pub3->bitlenJ & 7 || pub3->bitlenJ > pub3->bitlenP) return NULL;
++        if (input_len != sizeof(*hdr) + header_size + key_size * 3 + 20 + pub3->bitlenJ / 8 + (is_private ? 20 : 0))
++            return NULL;
++
++        dss_seed = is_private ? &priv3->DSSSeed : &pub3->DSSSeed;
++        counter = dss_seed->counter;
++        seed = dss_seed->seed;
++        prime_p = (const UCHAR *)(hdr + 1) + header_size;
++        prime_q = prime_p + key_size;
++        generator = prime_q + 20;
++        pub = generator + key_size + pub3->bitlenJ / 8;
++        priv = pub + key_size;
++    }
++    else return NULL;
+ 
+     if (!(key = create_key( algid, dsskey->bitlen, flags ))) return NULL;
+     if (!(key->group = SymCryptDlgroupAllocate( dsskey->bitlen, 0 )) ||
+@@ -263,27 +303,21 @@
+         return NULL;
+     }
+ 
+-    prime_p = (const UCHAR *)(dsskey + 1);
+-    prime_q = prime_p + key_size;
+-    generator = prime_q + 20;
+-    count = generator + key_size + (hdr->bType == PRIVATEKEYBLOB ? 20 : key_size);
+-    seed = count + 4;
+-
+     if (SymCryptDlgroupSetValue( prime_p, key_size, prime_q, 20, generator, key_size, SYMCRYPT_NUMBER_FORMAT_LSB_FIRST,
+-                                 NULL, seed, 20, *(UINT32 *)count, SYMCRYPT_DLGROUP_FIPS_NONE, key->group ))
++                                 NULL, seed, 20, counter, SYMCRYPT_DLGROUP_FIPS_NONE, key->group ))
+     {
+         destroy_key( key );
+         return NULL;
+     }
+ 
+-    if (hdr->bType == PRIVATEKEYBLOB)
++    if (is_private) /* the public value follows from the private one */
+     {
+-        priv = generator + key_size;
++        pub = NULL;
+         priv_size = 20;
+     }
+     else
+     {
+-        pub = generator + key_size;
++        priv = NULL;
+         pub_size = key_size;
+     }
+ 
+@@ -292,7 +326,6 @@
+         destroy_key( key );
+         return NULL;
+     }
+-
+     return key;
+ }
+ 
+@@ -824,6 +857,7 @@
+     switch (hdr->bVersion)
+     {
+     case 2:
++    case 3: /* used by .NET for private keys */
+         ret = import_key_dss2( container, hdr->aiKeyAlg, data, len, flags, ret_key );
+         break;
+ 
+@@ -911,11 +945,127 @@
+     return ret;
+ }
+ 
++BOOL WINAPI CPGetKeyParam( HCRYPTPROV hprov, HCRYPTKEY hkey, DWORD param, BYTE *data, DWORD *len,
++                           DWORD flags )
++{
++    struct container *container = (struct container *)hprov;
++    struct key *key = (struct key *)hkey;
++    DWORD value;
++
++    TRACE( "%IX, %IX, %lu, %p, %p, %08lx\n", hprov, hkey, param, data, len, flags );
++
++    if (!container || container->magic != MAGIC_CONTAINER)
++    {
++        SetLastError( NTE_BAD_UID );
++        return FALSE;
++    }
++    if (!key || key->magic != MAGIC_KEY)
++    {
++        SetLastError( NTE_BAD_KEY );
++        return FALSE;
++    }
++    if (flags)
++    {
++        SetLastError( NTE_BAD_FLAGS );
++        return FALSE;
++    }
++
++    switch (param)
++    {
++    case KP_KEYLEN:
++        value = key->bitlen;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_ALGID:
++        value = key->algid;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_PERMISSIONS:
++        value = CRYPT_READ | CRYPT_WRITE | CRYPT_EXPORT;
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_BLOCKLEN:
++        value = 0; /* not a block cipher */
++        return copy_param( data, len, &value, sizeof(value) );
++
++    case KP_SALT:
++    case KP_SALT_EX:
++    case KP_PADDING:
++    case KP_MODE:
++    case KP_MODE_BITS:
++    case KP_EFFECTIVE_KEYLEN:
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++
++    case KP_CERTIFICATE:
++        SetLastError( NTE_NO_KEY );
++        return FALSE;
++
++    default:
++        FIXME( "unhandled param %lu\n", param );
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++    }
++}
++
+ BOOL WINAPI CPSetKeyParam( HCRYPTPROV hprov, HCRYPTKEY hkey, DWORD param, BYTE *data, DWORD flags )
+ {
+-    FIXME( "%IX, %IX, %lu, %p, %08lx\n", hprov, hkey, param, data, flags );
+-    SetLastError( ERROR_INVALID_PARAMETER );
+-    return FALSE;
++    struct container *container = (struct container *)hprov;
++    struct key *key = (struct key *)hkey;
++    DWORD value;
++
++    TRACE( "%IX, %IX, %lu, %p, %08lx\n", hprov, hkey, param, data, flags );
++
++    if (!container || container->magic != MAGIC_CONTAINER)
++    {
++        SetLastError( NTE_BAD_UID );
++        return FALSE;
++    }
++    if (!key || key->magic != MAGIC_KEY)
++    {
++        SetLastError( NTE_BAD_KEY );
++        return FALSE;
++    }
++    if (flags)
++    {
++        SetLastError( NTE_BAD_FLAGS );
++        return FALSE;
++    }
++    if (!data)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++
++    value = *(const DWORD *)data;
++
++    switch (param)
++    {
++    case KP_KEYLEN:
++        if (value != key->bitlen)
++        {
++            SetLastError( NTE_BAD_KEY_STATE );
++            return FALSE;
++        }
++        return TRUE;
++
++    case KP_PERMISSIONS:
++        /* DSA keys are always usable for signing, nothing to enforce here */
++        return TRUE;
++
++    case KP_SALT:
++    case KP_SALT_EX:
++    case KP_PADDING:
++    case KP_MODE:
++    case KP_MODE_BITS:
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++
++    default:
++        FIXME( "unhandled param %lu\n", param );
++        SetLastError( NTE_BAD_TYPE );
++        return FALSE;
++    }
+ }
+ 
+ BOOL WINAPI CPGenRandom( HCRYPTPROV hprov, DWORD len, BYTE *buffer )

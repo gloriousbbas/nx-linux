@@ -1,0 +1,14 @@
+name: check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip fontconfig fonts-liberation fonts-dejavu-core ghostscript gcc-mingw-w64
+      - run: python3 -m unittest discover -s tests
+      - run: bash -n build-wine.sh && bash -n pack-wine.sh && bash -n print-pdf.sh && bash -n tests/wine/run.sh && bash dotnet-loader/build.sh "$RUNNER_TEMP/loader"

@@ -1,0 +1,32 @@
+Subject: opengl32: keep the draw buffers when the framebuffer is restored
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+opengl32: Keep the draw buffers when they are restored.
+
+After every SwapBuffers Wine restores the buffers of the window with
+wrap_glDrawBuffers( ctx->draw_buffers ), and set_default_fbo_draw_buffers()
+cleared that very array before reading it. A program that chose its buffers
+with glDrawBuffers was left with GL_NONE: NX 2606 drew no background and did
+not erase the previous picture while rotating a part.
+
+diff --git a/dlls/opengl32/unix_wgl.c b/dlls/opengl32/unix_wgl.c
+--- a/dlls/opengl32/unix_wgl.c
++++ b/dlls/opengl32/unix_wgl.c
+@@ -930,13 +930,14 @@
+         if (src[i] && !drawable_buffer_from_buffer( draw, src[i] )) return dst;
+     }
+ 
+-    memset( ctx->draw_buffers, 0, sizeof(ctx->draw_buffers) );
++    /* src may be ctx->draw_buffers itself, when the buffers are being restored */
+     for (GLsizei i = 0; i < count; i++)
+     {
+         dst[i] = drawable_buffer_from_buffer( draw, src[i] );
+         if (i >= ARRAY_SIZE(ctx->draw_buffers)) FIXME( "Needs %u draw buffers\n", i );
+         else ctx->draw_buffers[i] = src[i];
+     }
++    for (GLsizei i = count; i < ARRAY_SIZE(ctx->draw_buffers); i++) ctx->draw_buffers[i] = GL_NONE;
+ 
+     ctx->draw_buffer_count = count;
+     return dst;

@@ -1,0 +1,1696 @@
+#!/usr/bin/env python3
+"""nx-linux: installs and runs Siemens NX (Designcenter) on Linux.
+
+The program keeps its own copy of Wine and its own Windows environment, separate from
+the system's Wine. It does not change Siemens files or the licence check.
+"""
+import argparse
+import collections
+import contextlib
+import fcntl
+import hashlib
+import json
+import locale
+import lzma
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
+
+if sys.version_info < (3, 12):
+    sys.exit("nx-linux needs Python 3.12 or newer, this is " + platform.python_version())
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import fontalias  # noqa: E402
+import nxmsi  # noqa: E402
+
+VERSION = "0.1"
+NX_DIR = "NX2606"
+NX_WIN_BASE = rf"C:\Siemens\{NX_DIR}"
+LANGUAGES = ("english", "german", "russian", "french", "spanish", "italian", "japanese", "korean",
+             "simpl_chinese", "trad_chinese", "braz_portuguese", "czech", "hungarian", "polish")
+# msiexec: 0 = success, 3010 = success, restart needed (Unix sees only the low byte).
+MSI_OK = {0, 3010 & 0xFF}
+NEED_GB = (40, 75)  # for the presets design and full
+CORE = ["FEAT_DRAFTING", "FEAT_TRANSLATORS", "FEAT_ADVANCED_SHEET_METAL", "FEAT_ROUTING", "FEAT_COMPOSITES",
+        "FEAT_VALIDATION"]
+# Without FEAT_CORE there is no record of NX itself: ugs_router.exe does not find the program and files do not open.
+REQUIRED = ["FEAT_NXPLATFORM", "FEAT_CORE", "FEAT_CORE_SSC", "FEAT_UGFLEXLM", "FEAT_UGFLEXLM_ENV"]
+PRESETS = {"design": CORE,  # parts, assemblies, drawings, file exchange
+           "cam": [*CORE, "FEAT_MANUFACTURING"],
+           # Without FEAT_NXTMG there is no thermal and flow solver, and NX does not say so: it reports "solved" but there is no result.
+           "sim": [*CORE, "FEAT_SIMULATION", "FEAT_NXNASTRAN", "FEAT_NXTMG"],
+           # Everything the installer selects by itself plus Nastran, Model Based Part Manufacturing and the thermal and flow solver.
+           "standard": [*CORE, "FEAT_MANUFACTURING", "FEAT_SIMULATION", "FEAT_NXNASTRAN", "FEAT_NXTMG", "FEAT_MODELBASEDPARTMANUFACTURING",
+                    "FEAT_AUTOMATED_TESTING_STUDIO", "FEAT_AUTOMOTIVE", "FEAT_CFDD", "FEAT_DIAGRAMMING",
+                    "FEAT_ECLASS_NX_AUTHOR", "FEAT_FABRICMODELER", "FEAT_IMMERSIVE", "FEAT_INDUSTRIAL_ELECTRICAL_DESIGN",
+                    "FEAT_IP_SIMPLIFY", "FEAT_MANUFACTURING_PLANNING", "FEAT_MECHATRONICS", "FEAT_MOLDED_PART_DESIGN",
+                    "FEAT_OPTIMIZATION_TOOLS", "FEAT_STUDIO_RENDER", "FEAT_TOOLING_DESIGN", "FEAT_ZONE_BASED_MASS_ANALYSIS"],
+           "full": ["ALL"]}
+SUMS = "nx-linux-sums.json"
+
+
+class Problem(Exception):
+    """An error to show to the user without a traceback."""
+
+
+# ---------- paths and settings ----------
+
+def home() -> Path:
+    base = os.environ.get("NX_LINUX_HOME")
+    if base:
+        return Path(base).resolve()
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "nx-linux"
+
+
+def prefix() -> Path:
+    return home() / "prefix"
+
+
+def wine_bin(name="wine") -> Path:
+    return home() / "wine" / "bin" / name
+
+
+def load_config() -> dict:
+    try:
+        return json.loads((home() / "config.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        raise Problem(f"The settings in {home() / 'config.json'} cannot be read: {e}. Correct the file or rename it, then set the licence server again.")
+
+
+def save_config(**changes) -> dict:
+    """Adds settings. The value None removes an entry."""
+    home().mkdir(parents=True, exist_ok=True)
+    with open(home() / ".config.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = {k: v for k, v in {**load_config(), **changes}.items() if v is not None}
+        tmp = home() / "config.json.tmp"
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(home() / "config.json")
+    return cfg
+
+
+@contextlib.contextmanager
+def alone(name=""):
+    """Two commands that change the environment must not run at the same time."""
+    home().mkdir(parents=True, exist_ok=True)
+    with open(home() / ".lock", "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("Another nx-linux command is still running. Wait until it ends and repeat.")
+        lock.truncate(0)
+        lock.write(name)
+        lock.flush()
+        yield
+
+
+def not_changing():
+    """NX must not be opened while another command changes its files. Building, unpacking and a plain check do not disturb it."""
+    with open(home() / ".lock", "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            name = lock.read()
+            if name not in ("build", "unpack", "verify"):
+                raise Problem(f"\"nx-linux {name}\" is running and changes the NX files. Wait until it ends and repeat.")
+
+
+def to_windows(path) -> str:
+    """/home/me/a.prt -> Z:\\home\\me\\a.prt"""
+    return "Z:" + str(Path(path).resolve()).replace("/", "\\")
+
+
+# ---------- running Wine ----------
+
+def utf8_locale() -> str:
+    """en_US.UTF-8, or C.UTF-8 if the system does not have it. Without UTF-8 Wine does not open files that have other than English letters in their names."""
+    before = locale.setlocale(locale.LC_CTYPE)
+    try:
+        return locale.setlocale(locale.LC_CTYPE, "en_US.UTF-8")
+    except locale.Error:
+        return "C.UTF-8"
+    finally:
+        locale.setlocale(locale.LC_CTYPE, before)
+
+
+def wine_env(cfg=None, debug="") -> dict:
+    cfg = load_config() if cfg is None else cfg
+    # Wine settings of the user's other programs must not get in here.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("WINE", "UGII_", "UGS_", "SPLM_")) and k != "LD_LIBRARY_PATH"}
+    env["WINEPREFIX"] = str(prefix())
+    env["PATH"] = f"{wine_bin().parent}:{env.get('PATH', '/usr/bin:/bin')}"
+    # Installers must not fill the menu with icons, integrate makes our own.
+    env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
+    env["WINEDEBUG"] = debug or "fixme-all"
+    # WPF of .NET 4.8 goes into an endless loop under Wine with some locales, and a comma instead of
+    # a point gets in the way when you type dimensions.
+    env["LC_ALL"] = utf8_locale()
+    if cfg.get("license"):
+        env["SPLM_LICENSE_SERVER"] = cfg["license"]
+    if cfg.get("bundle"):
+        env["UGS_LICENSE_BUNDLE"] = cfg["bundle"]
+    env["UGII_LANG"] = cfg.get("language", "english")
+    return env
+
+
+VC_DLLS = ("concrt140", "msvcp140", "msvcp140_1", "msvcp140_2", "msvcp140_atomic_wait", "msvcp140_codecvt_ids",
+           "vcamp140", "vccorlib140", "vcomp140", "vcruntime140", "vcruntime140_1")
+
+
+def wine_file(path: Path) -> bool:
+    """Wine marks its own libraries in the header."""
+    with open(path, "rb") as f:
+        head = f.read(256)
+    return b"Wine builtin DLL" in head or b"Wine placeholder DLL" in head
+
+
+def wrong_vc() -> list:
+    """Visual C++ libraries that are missing or still come from Wine, where some functions are only stubs."""
+    paths = [prefix() / "drive_c/windows/system32" / f"{n}.dll" for n in VC_DLLS]
+    return [p.name for p in paths if not p.is_file() or wine_file(p)]
+
+
+def need_wine():
+    if not os.access(wine_bin(), os.X_OK):
+        raise Problem("Our Wine is not built yet. First run: nx-linux build")
+
+
+def need_prefix():
+    need_wine()
+    done = load_config().get("setup", [])
+    if not (prefix() / "system.reg").exists() or any(key not in done for key, _, _ in SETUP):
+        raise Problem("The environment is not ready. First run: nx-linux setup --accept-licenses")
+    if wrong := wrong_vc():
+        raise Problem(f"These Visual C++ libraries are not from Microsoft: {', '.join(wrong)}. To correct it: nx-linux setup --accept-licenses")
+
+
+def need_7z():
+    if not shutil.which("7z"):
+        raise Problem("The program 7z is needed: sudo apt install 7zip")
+
+
+def wine_programs(mark="") -> dict:
+    """All running programs of our Wine: {pid: command line}. mark: only those with this environment variable."""
+    found, base = {}, f"{(home() / 'wine').resolve()}/"
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            if os.readlink(d / "exe").startswith(base) and mark.encode() in (d / "environ").read_bytes():
+                found[int(d.name)] = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:  # the program has already ended or belongs to someone else
+            pass
+    return found
+
+
+def nx_programs(mark="") -> dict:
+    """Running NX programs: {pid: name}."""
+    rx = re.compile(re.escape(NX_WIN_BASE) + r"\\[^\"]*?([\w.-]+\.exe)", re.I)
+    return {pid: m[1].lower() for pid, line in wine_programs(mark).items() if (m := rx.search(line))}
+
+
+def need_closed():
+    """The command would close NX or replace files under it, so it does not start while NX is open."""
+    if names := sorted(set(nx_programs().values())):
+        raise Problem(f"NX is open now ({', '.join(names)}). Save your work, close NX and repeat the command.")
+
+
+def stop_wine():
+    """Stops all programs of our environment and nothing else: wineserver is bound to our WINEPREFIX."""
+    subprocess.run([str(wine_bin("wineserver")), "-k"], env=wine_env())
+
+
+def new_log(name) -> Path:
+    logs = home() / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    return logs / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}.log"
+
+
+def wine(args, log: Path, env=None, ok=(0,), limit=None) -> int:
+    with open(log, "ab") as out:
+        try:
+            code = subprocess.run([str(wine_bin()), *args], env=env or wine_env(), stdout=out, timeout=limit,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+        except subprocess.TimeoutExpired:
+            stop_wine()
+            raise Problem(f"The command {args[0]} did not finish within {limit // 60} min. Log: {log}")
+    if code not in ok:
+        raise Problem(f"The command {args[0]} ended with code {code}. Log: {log}")
+    return code
+
+
+# ---------- the NX kit ----------
+
+def unsafe_name(name: str) -> bool:
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    return ".." in parts or name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", name) is not None
+
+
+def inspect_zip(path: Path) -> int:
+    """Checks the table of contents of the archive, returns the unpacked size."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = z.infolist()
+    except (zipfile.BadZipFile, OSError) as e:
+        raise Problem(f"The archive is damaged or not completely downloaded: {e}. Download it again.")
+    bad = [i.filename for i in infos if unsafe_name(i.filename)]
+    if bad:
+        raise Problem(f"Suspicious path in the archive: {bad[0]}")
+    if not any(i.filename.lower().endswith(".msi") for i in infos):
+        raise Problem("There is no .msi installer in the archive. Is this really the NX installer?")
+    return sum(i.file_size for i in infos)
+
+
+def zip_sums(path: Path) -> dict:
+    """Names, sizes and checksums of all files in the archive, from its table of contents."""
+    inspect_zip(path)
+    with zipfile.ZipFile(path) as z:
+        return {i.filename.replace("\\", "/"): [i.file_size, i.CRC] for i in z.infolist() if not i.is_dir()}
+
+
+def test_zip(path: Path):
+    """Full check of the checksums."""
+    inspect_zip(path)
+    print("Checking the checksums, for 18 GB this takes a few minutes...", flush=True)
+    if shutil.which("7z"):
+        if subprocess.run(["7z", "t", "-bso0", str(path)]).returncode:
+            raise Problem("The archive is damaged. Download it again.")
+    else:
+        with zipfile.ZipFile(path) as z:
+            broken = z.testzip()
+        if broken:
+            raise Problem(f"The archive is damaged, file: {broken}. Download it again.")
+    print("The archive is intact.")
+
+
+def file_crc(path: Path) -> int:
+    crc = 0
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            crc = zlib.crc32(block, crc)
+    return crc
+
+
+def unpack_member(zip_path: Path, info, target: Path):
+    """Unpacks one file. zipfile checks the CRC while reading, a full disk or a write error raises OSError."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path) as z, z.open(info) as src, open(target, "wb") as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+    except (zipfile.BadZipFile, zlib.error, OSError) as e:
+        raise Problem(f"The file {info.filename} could not be unpacked: {e}")
+
+
+def extract_zip(path: Path, dest: Path, jobs=3):
+    size = inspect_zip(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(dest.parent).free
+    if free < size * 1.1:
+        raise Problem(f"Not enough space: {size / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free.")
+    part = dest.with_name(dest.name + ".part")
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir()
+    with zipfile.ZipFile(path) as z:
+        infos = [i for i in z.infolist() if not i.is_dir()]
+    names = {i.filename: i.filename.replace("\\", "/") for i in infos}
+    print(f"Unpacking {len(infos)} files, {size / 1e9:.1f} GB...", flush=True)
+    done = 0
+    with ThreadPoolExecutor(jobs) as pool:
+        # Large files first, so that the threads finish at about the same time.
+        work = {pool.submit(unpack_member, path, i, part / names[i.filename]): i
+                for i in sorted(infos, key=lambda i: -i.file_size)}
+        try:
+            for f in as_completed(work):
+                info = work[f]
+                f.result()
+                before, done = done, done + info.file_size
+                if before * 10 // max(size, 1) != done * 10 // max(size, 1):
+                    print(f"  {done * 100 // size}%", flush=True)
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+    (part / SUMS).write_text(json.dumps(zip_sums(path), ensure_ascii=False, indent=0), encoding="utf-8")
+    part.rename(dest)
+    print(f"Done: {len(infos)} files.")
+
+
+def verify_tree(root: Path, jobs=3, only=None, needed=()) -> list:
+    """Compares an unpacked folder (or only the files in only) with the saved checksums. Returns the damaged files.
+
+    A file from needed without a saved checksum counts as damaged: nobody can tell whether it is right."""
+    try:
+        sums = json.loads((root / SUMS).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Problem(f"The folder {root} has no file {SUMS}: it was not unpacked by nx-linux unpack.")
+
+    def broken(item):
+        name, (size, crc) = item
+        p = root / name
+        if not p.is_file() or p.stat().st_size != size:
+            return name
+        return None if file_crc(p) == crc else name
+
+    with ThreadPoolExecutor(jobs) as pool:
+        bad = filter(None, pool.map(broken, [i for i in sums.items() if only is None or i[0] in only]))
+        return sorted({*bad, *(set(needed) - sums.keys())})
+
+
+def need_intact(root: Path, only=None, needed=()):
+    if bad := verify_tree(root, only=only, needed=needed):
+        raise Problem(f"Damaged files of the installer: {', '.join(bad[:5])}. Delete the folder {root} and unpack it again.")
+
+
+def needed_archives(root: Path, msi, entries) -> set:
+    """The installer and the archives with these files, as they are called in the checksums. A name with # is inside the installer."""
+    folder = msi.path.parent.relative_to(root)
+    return {(folder / n).as_posix() for n in (msi.path.name, *(e.cab for e in entries if not e.cab.startswith("#")))}
+
+
+def find_kit(root: Path) -> dict:
+    """Finds the NX installer and what it depends on in an unpacked kit."""
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+
+    def first(pattern):
+        return next((p for p in files if re.fullmatch(pattern, p.name, re.I)), None)
+
+    kit = {"msi": first(r"siemens(nx|designcenter)\.msi"),
+           "vcredist": first(r"vc_?redist\.x64\.exe"),
+           "dotnet48": first(r"ndp48-.*\.exe"),
+           "desktop": first(r"windowsdesktop-runtime-.*x64\.exe"),
+           "aspnet": first(r"aspnetcore-runtime-.*x64\.exe"),
+           "webview2": first(r"MicrosoftEdgeWebView2RuntimeInstallerX64\.exe")}
+    if not kit["msi"]:
+        raise Problem(f"SiemensNX.msi or SiemensDesigncenter.msi was not found in {root}")
+    return kit
+
+
+def saved_kits() -> list:
+    """Unpacked kits, the latest first."""
+    return [p.parent for p in sorted((home() / "kit").glob(f"*/{SUMS}"), key=lambda p: -p.stat().st_mtime)]
+
+
+def saved_kit() -> Path:
+    if not saved_kits():
+        raise Problem("The installer is not unpacked yet: nx-linux unpack FILE.zip")
+    return saved_kits()[0]
+
+
+def registered(msi) -> bool:
+    """Whether the registry of our environment lists exactly this product in exactly this version."""
+    code, version = msi.product()
+    try:
+        text = (prefix() / "system.reg").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return False
+    for key in re.findall(r"^\[Software\\\\(?:Wow6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\"
+                          + re.escape(code) + r"\].*?(?=^\[|\Z)", text, re.M | re.S | re.I):
+        if f'"DisplayVersion"="{version}"' in key:
+            return True
+    return False
+
+
+def installed_kit(folder=None) -> tuple:
+    """The kit this NX was installed from, and its installer. Files of another version are no good for repairs."""
+    need_7z()
+    saved = load_config().get("kit")
+    folders = [folder.resolve()] if folder else [*([Path(saved)] if saved else []), *saved_kits()]
+    for root in dict.fromkeys(f for f in folders if f.is_dir()):
+        msi = nxmsi.Msi(find_kit(root)["msi"])
+        if registered(msi):
+            save_config(kit=str(root))
+            return root, msi
+    raise Problem(f"The installer that this NX came from was not found. Looked in: {', '.join(map(str, folders)) or 'none are unpacked'}. Name "
+                  "its folder: --kit FOLDER")
+
+
+# ---------- licence ----------
+
+def parse_license(value: str) -> list:
+    servers = []
+    for item in filter(None, (s.strip() for s in value.split(";"))):
+        m = re.fullmatch(r"(\d{1,5})@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)", item)
+        if not m or not 0 < int(m[1]) < 65536:
+            raise Problem(f"Wrong address \"{item}\". It has to look like port@server, for example 29000@server.example")
+        servers.append((m[2], int(m[1])))
+    if not servers:
+        raise Problem("The address of the licence server is empty.")
+    return servers
+
+
+def server_error(host, port, timeout=4):
+    """None if the server answers, otherwise the error text."""
+    try:
+        with socket.create_connection((host, port), timeout):
+            return None
+    except socket.gaierror:
+        return "the server name was not found, check the network and the VPN"
+    except OSError as e:
+        return f"no connection ({e.strerror or e}), check the network and the VPN"
+
+
+# ---------- reading the log ----------
+
+LOG_PATTERNS = (
+    ("Missing Windows functions", re.compile(r"unimplemented function (\S+?),? ")),
+    ("Missing libraries", re.compile(r"Library (\S+) \(which is needed by", re.I)),
+    ("Crashes", re.compile(r"(Unhandled exception[^\n]{0,60}|Unhandled page fault on \w+ access)")),
+    ("Wine errors", re.compile(r"\berr:(\w+:\w+)")),
+    ("Wine stubs", re.compile(r"\bfixme:(\w+:\w+)")),
+)
+
+
+def diagnose(text: str) -> dict:
+    result = {}
+    for title, rx in LOG_PATTERNS:
+        found = collections.Counter(rx.findall(text))
+        if found:
+            result[title] = found.most_common(12)
+    return result
+
+
+# ---------- commands ----------
+
+def nx_folder() -> Path:
+    return prefix() / "drive_c" / "Siemens" / NX_DIR
+
+
+def installed_exe():
+    base = nx_folder()
+    if not base.is_dir():
+        return None
+    # UGII only holds a wrapper with the same name, the program itself is in NXBIN.
+    return next((p for p in base.glob("*/*") if p.name.lower() == "ugraf.exe" and p.parent.name.lower() == "nxbin"), None)
+
+
+# What the program behind the menu entry consists of. The folder it comes from may also hold parts, logs or the installer of NX.
+PROGRAM = ("nx-linux", "nxmsi.py", "fontalias.py", "build-wine.sh", "pack-wine.sh", "print-pdf.sh", "pdfprinter.c", "wine-ready.txt",
+           "README.md", "NOTICE.md", "LICENSE", "LICENSES/*.txt", "patches/*.patch", "patches/nanosvg/*.h",
+           "dotnet-loader/build.sh", "dotnet-loader/*.c", "dotnet-loader/*.h", "dotnet-loader/*.def", "tests/nx/check.py")
+
+
+def program_files(folder: Path) -> dict:
+    return {p.relative_to(folder): p.read_bytes() for pattern in PROGRAM for p in folder.glob(pattern) if p.is_file()}
+
+
+def version_in(folder: Path) -> list:
+    program = folder / "nx-linux"
+    m = re.search(r'^VERSION = "([\d.]+)"', program.read_text(encoding="utf-8") if program.is_file() else "", re.M)
+    return [int(n) for n in m[1].split(".")] if m else []
+
+
+def wine_tag() -> str:
+    """Which Wine this version of nx-linux needs: the name depends on the patches and build settings."""
+    return subprocess.run(["bash", str(HERE / "build-wine.sh"), "--tag"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def wine_ready() -> bool:
+    stamp = home() / "wine/nx-linux-build"
+    return os.access(wine_bin(), os.X_OK) and stamp.is_file() and stamp.read_text().strip() == wine_tag()
+
+
+def ready_made() -> tuple | None:
+    """SHA-256 and address of the finished Wine for exactly this version of nx-linux. None if there is none or it did not start here."""
+    tag = wine_tag()
+    if load_config().get("compile") == tag:
+        return None
+    rows = (row.split() for row in (HERE / "wine-ready.txt").read_text().splitlines())
+    return next(((r[1], r[2]) for r in rows if len(r) == 3 and r[0] == tag), None)
+
+
+def graphics() -> str:
+    """What glxinfo says about the graphics card. Empty without the program or without access to the screen."""
+    return subprocess.run(["glxinfo", "-B"], capture_output=True, text=True).stdout if shutil.which("glxinfo") else ""
+
+
+def cmd_doctor(_):
+    bad = 0
+
+    def line(ok, text, hint=""):
+        nonlocal bad
+        bad += ok is False
+        print({True: "  OK   ", False: "  NO  ", None: "  !    "}[ok] + text + (f"\n         {hint}" if hint and ok is not True else ""))
+
+    gl = graphics()
+    r = re.search(r"OpenGL renderer string: (.+)", gl)
+    v = re.search(r"OpenGL core profile version string: (\d+)\.(\d+)", gl)
+    hard = bool(r) and "llvmpipe" not in r[1]
+    if shutil.which("glxinfo"):
+        line(hard and bool(v) and int(v[1]) >= 4, f"Graphics card: {r[1] if r else 'unknown'}", "OpenGL 4 from a real graphics card is needed")
+    else:
+        line(None, "The graphics card was not checked, the program glxinfo is missing", "sudo apt install mesa-utils")
+    mem = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 1048576
+    line(True if mem >= 31 else None if mem >= 7.5 else False, f"Memory: {mem:.0f} GB", "Siemens recommends 32 GB, the minimum is 8")
+    line(utf8_locale() != "C.UTF-8" or None, "Language en_US.UTF-8 for file names", "sudo locale-gen en_US.UTF-8")
+    line(shutil.which("7z") is not None, "Unpacker 7z", "sudo apt install 7zip")
+    line(shutil.which("gs") is not None or None, "Ghostscript for printing to PDF", "sudo apt install ghostscript")
+    line(any("Regular" in fontalias.installed(f) for f in fontalias.SANS), "Fonts to stand in for Arial",
+         "sudo apt install fontconfig fonts-liberation fonts-dejavu-core")
+    where = next(p for p in (home(), *home().parents) if p.exists())
+    free = shutil.disk_usage(where).free / 1e9
+    done = installed_exe() is not None
+    least, most = (5, 5) if done else NEED_GB
+    line(free >= least and (free >= most or None), f"Free disk space: {free:.0f} GB",
+         f"The installation needs {least} GB for the preset design and up to {most} GB for full" if not done else f"NX needs about {least} GB to work")
+    line(True if os.path.exists("/dev/ntsync") else None, "Fast synchronisation with ntsync",
+         "NX is slower without it: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync")
+    if os.access(wine_bin(), os.X_OK) and not wine_ready():
+        line(None, "Our Wine belongs to another version of nx-linux", "To update it: nx-linux build")
+    else:
+        line(wine_ready(), "Our Wine", "nx-linux build")
+    server = wine_bin("wineserver")
+    if server.is_file() and b"/dev/ntsync" not in server.read_bytes() + (home() / "wine/lib/wine/x86_64-unix/ntdll.so").read_bytes():
+        line(None, "Wine was built without ntsync", "NX will be slower. The file linux/ntsync.h from kernel 6.14 or newer is needed, then nx-linux build --fresh")
+    ready = (prefix() / "system.reg").exists()
+    if not done:
+        line(bool(saved_kits()), "The NX installer is unpacked" if saved_kits() else "The NX installer is not unpacked yet", "nx-linux unpack FILE.zip")
+    line(ready, "Environment", "nx-linux setup --accept-licenses")
+    if ready:
+        line(not wrong_vc(), "Visual C++ libraries from Microsoft", "nx-linux setup --accept-licenses")
+    half = load_config().get("installing")
+    line(done and not half, "The installation of NX is not finished" if half else "NX is installed" if done else "NX is not installed yet", "nx-linux install FILE.zip")
+    own = home() / "app"
+    if own.is_dir() and HERE != own.resolve():
+        same = program_files(own) == program_files(HERE)
+        line(same or None, f"The menu entry starts {'this' if same else 'another'} version of nx-linux", "To replace it by this one: nx-linux integrate")
+    lic = load_config().get("license")
+    if not lic:
+        line(False, "No licence server is set", "nx-linux license port@server")
+    else:
+        errors = [server_error(host, port) for host, port in parse_license(lic)]
+        for err in errors:  # the address is not shown: problem reports ask for this output. One server that answers is enough
+            line(err is None or (None if None in errors else False), "Licence server", err or "")
+    if not done:
+        print("\nOne command does all of this in the right order: nx-linux start")
+    return 1 if bad else 0
+
+
+def build_dirs() -> list:
+    return [*(home() / "src").glob("build-*"), *(home() / "src").glob("wine-*/")]
+
+
+def drop_old_builds():
+    """Build folders of other versions take several GB, and nothing uses them any more."""
+    for d in build_dirs():
+        if not d.name.endswith(wine_tag()):
+            shutil.rmtree(d)
+
+
+def put_wine(new: Path) -> int:
+    """Puts the finished Wine in place of the old one. An open NX would mix libraries of two builds, so we wait until it is closed."""
+    need_closed()
+    for _ in range(20):  # Wine's services close by themselves a few seconds after the last program
+        if not wine_programs():
+            break
+        time.sleep(1)
+    else:
+        raise Problem("Programs of our Wine are still running. Close them (nx-linux stop) and repeat: the finished build is kept.")
+    # The old Wine stays in wine.old: build --previous brings it back.
+    old, spare = home() / "wine.old", home() / "wine.spare"
+    shutil.rmtree(spare, ignore_errors=True)
+    if (home() / "wine").exists():
+        (home() / "wine").rename(spare)
+    new.rename(home() / "wine")
+    shutil.rmtree(old, ignore_errors=True)
+    if spare.exists():
+        spare.rename(old)
+        print("The previous Wine is kept, to go back to it: nx-linux build --previous")
+    # Two parts of our Wine were copied into the environment, they have to be from the same version.
+    done = load_config().get("setup", [])
+    if "dotnet48" in done:
+        copy_loader()
+    if "printer" in done:
+        setup_printer({}, home() / "logs/build-printer.log")
+    print(f"Done: {home() / 'wine'}")
+    return 0
+
+
+def download(digest: str, url: str, target: Path):
+    print("Downloading the finished Wine...", flush=True)
+    seen = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r, open(target, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            while block := r.read(1 << 20):
+                f.write(block)
+                seen.update(block)
+                if total and sys.stdout.isatty():
+                    print(f"\r  {100 * f.tell() // total} % ", end="", flush=True)
+    except OSError as e:
+        raise Problem(f"Wine could not be downloaded: {e}. Repeat, or compile it: nx-linux build --compile")
+    if sys.stdout.isatty():
+        print()
+    if seen.hexdigest() != digest:
+        raise Problem("The checksum of the downloaded Wine is wrong. Repeat, or compile it: nx-linux build --compile")
+
+
+def finished_wine(args) -> Path | None:
+    """Unpacks a Wine that was compiled elsewhere. None if there is none for this version or it does not start on this system."""
+    found = None if args.file else ready_made()
+    if not args.file and not found:
+        return None
+    if args.file and not args.file.is_file():
+        raise Problem(f"File not found: {args.file}")
+    new = home() / "wine.new"
+    with tempfile.TemporaryDirectory(dir=home()) as tmp:
+        archive = args.file or Path(tmp) / "wine.tar.xz"
+        if found:
+            download(*found, archive)
+        print("Unpacking Wine...", flush=True)
+        try:
+            with tarfile.open(archive) as t:
+                t.extractall(tmp, filter="data")
+        except (OSError, EOFError, tarfile.TarError, lzma.LZMAError) as e:
+            raise Problem(f"The archive with Wine cannot be unpacked: {e}")
+        wine_dir = Path(tmp) / "wine"
+        stamp = wine_dir / "nx-linux-build"
+        if not stamp.is_file() or stamp.read_text().strip() != wine_tag():
+            raise Problem("This archive contains a Wine for another version of nx-linux.")
+        try:
+            works = subprocess.run([str(wine_dir / "bin/wine"), "--version"], capture_output=True).returncode == 0
+        except OSError:
+            works = False
+        if not works:
+            print("The finished Wine does not start on this system, so it has to be compiled.")
+            save_config(compile=wine_tag())  # from now on nx-linux start installs the packages for compiling
+            return None
+        shutil.rmtree(new, ignore_errors=True)
+        wine_dir.rename(new)
+    return new
+
+
+def cmd_build(args):
+    need_closed()
+    if args.previous:
+        if not (home() / "wine.old").exists():
+            raise Problem("There is no previous Wine: it exists after the second build.")
+        return put_wine(home() / "wine.old")
+    if not (args.compile or args.fresh or args.jobs) and (new := finished_wine(args)):
+        put_wine(new)
+        drop_old_builds()
+        return 0
+    cmd = ["bash", str(HERE / "build-wine.sh"), str(home()), *([str(args.jobs)] if args.jobs else [])]
+    new = home() / "wine.new"
+    for d in build_dirs() if args.fresh else []:
+        shutil.rmtree(d)
+    if code := subprocess.run(cmd).returncode:
+        return code
+    put_wine(new)
+    drop_old_builds()
+    return 0
+
+
+DOTNET48 = 528040  # the lowest release number of .NET Framework 4.8
+
+
+def reg_add(log, key, name, kind, value):
+    wine(["reg", "add", key, "/v", name, "/t", kind, "/d", value, "/f"], log)
+
+
+def dotnet_release(log) -> int:
+    out = subprocess.run([str(wine_bin()), "reg", "query", r"HKLM\Software\Microsoft\NET Framework Setup\NDP\v4\Full",
+                          "/v", "Release"], env=wine_env(), capture_output=True, text=True, errors="replace").stdout
+    m = re.search(r"Release\s+REG_DWORD\s+0x([0-9a-f]+)", out, re.I)
+    return int(m[1], 16) if m else 0
+
+
+OVERRIDES = r"HKCU\Software\Wine\DllOverrides"
+
+
+def setup_prefix(kit, log):
+    # Without mscoree Wine does not install its Mono, which gets in the way of the real .NET Framework.
+    env = wine_env()
+    env["WINEDLLOVERRIDES"] += ";mscoree,mshtml="
+    wine(["wineboot", "-i"], log, env)
+    # After a new build Wine would update the environment and hang at a question: .NET is already the real one, and Wine installs its own.
+    (prefix() / ".update-timestamp").write_text("disable\n")
+    # Services start installers without our WINEDLLOVERRIDES, so the ban on menu icons is needed here too.
+    reg_add(log, OVERRIDES, "winemenubuilder.exe", "REG_SZ", "")
+    # With a busy disk the service RpcSs does not start within the usual 10 seconds, and installers wait for it forever.
+    reg_add(log, r"HKLM\System\CurrentControlSet\Control", "ServicesPipeTimeout", "REG_SZ", "120000")
+
+
+NET_DIR = r"C:\windows\Microsoft.NET"
+
+
+def copy_loader():
+    """Wine's mscoree.dll can only start Mono, so we install our own, which passes calls on to the real .NET."""
+    for d in ("system32", "syswow64"):
+        dll = prefix() / "drive_c/windows" / d / "mscoree.dll"
+        dll.unlink(missing_ok=True)
+        shutil.copy(home() / "wine/dotnet-loader" / d / "mscoree.dll", dll)
+
+
+def setup_dotnet48(kit, log):
+    wine(["winecfg", "/v", "win7"], log)  # under a newer Windows the installer thinks .NET 4.8 is part of the system
+    env = wine_env()
+    env["WINEDLLOVERRIDES"] += ";fusion=b"
+    wine([to_windows(kit["dotnet48"]), "/sfxlang:1027", "/q", "/norestart"], log, env, ok={*MSI_OK, 1641 & 0xFF})
+    # In Windows mscoree.dll and InstallRoot belong to the system, the .NET installer does not create them.
+    copy_loader()
+    for key, framework in ((r"HKLM\Software\Microsoft", "Framework64"), (r"HKLM\Software\Wow6432Node\Microsoft", "Framework")):
+        reg_add(log, key + r"\.NETFramework", "InstallRoot", "REG_SZ", f"{NET_DIR}\\{framework}\\")
+    reg_add(log, OVERRIDES, "*mscoree", "REG_SZ", "native")
+    if dotnet_release(log) < DOTNET48 or not dotnet_works(log):
+        raise Problem(f".NET Framework 4.8 was not installed. Log: {log}")
+
+
+def dotnet_works(log) -> bool:
+    """Compiles a tiny program with the compiler of .NET and runs it, in 64 and 32 bits."""
+    work = prefix() / "drive_c/nx-linux-check"
+    work.mkdir(exist_ok=True)
+    (work / "t.cs").write_text("class T { static int Main() { return System.Environment.Version.Major == 4 ? 48 : 1; } }")
+    try:
+        for bits, framework in (("x64", "Framework64"), ("x86", "Framework")):
+            wine([rf"{NET_DIR}\{framework}\v4.0.30319\csc.exe", "/nologo", f"/platform:{bits}",
+                  rf"/out:C:\nx-linux-check\{bits}.exe", r"C:\nx-linux-check\t.cs"], log)
+            wine([rf"C:\nx-linux-check\{bits}.exe"], log, ok=(48,))
+    except Problem:
+        return False
+    finally:
+        shutil.rmtree(work)
+    return True
+
+
+def setup_windows(kit, log):
+    wine(["winecfg", "/v", "win11"], log)
+
+
+def bundle(name, proof=None, action="/install"):
+    """An installer from Microsoft. proof: what must exist on drive C afterwards.
+
+    The exit code is not enough: Linux sees only its low byte, and some errors look like success."""
+    def run(kit, log):
+        # 1638: this version or a newer one is already installed.
+        wine([to_windows(kit[name]), action, "/quiet", "/norestart"], log, ok={*MSI_OK, 1638 & 0xFF})
+        if proof and not any((prefix() / "drive_c").glob(proof)):
+            raise Problem(f"{kit[name].name} finished, but its files are not there. Log: {log}")
+    return run
+
+
+def setup_vcredist(kit, log):
+    """Visual C++ libraries from Microsoft instead of the ones built into Wine, where some functions are only stubs.
+
+    Some built-in ones have no version number, others have a higher one than the kit, and the installer would keep them.
+    So we remove all of them first. /repair is needed if the package is already listed as installed."""
+    for name in VC_DLLS:
+        dll = prefix() / "drive_c/windows/system32" / f"{name}.dll"
+        if dll.is_file() and wine_file(dll):
+            dll.unlink()
+    for action in ("/install", "/repair"):
+        bundle("vcredist", action=action)(kit, log)
+        if not wrong_vc():
+            break
+    else:
+        raise Problem(f"The Visual C++ installer did not install: {', '.join(wrong_vc())}. Log: {log}")
+    for name in VC_DLLS:
+        reg_add(log, OVERRIDES, name, "REG_SZ", "native,builtin")
+
+
+def setup_webview2(kit, log):
+    try:
+        wine([to_windows(kit["webview2"]), "/silent", "/install"], log, limit=900)
+    except Problem:  # three minutes are usually enough, but its update service sometimes hangs
+        wine([to_windows(kit["webview2"]), "/silent", "/install"], log, limit=900)
+    if not any((prefix() / "drive_c").glob("Program Files (x86)/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe")):
+        raise Problem(f"The WebView2 installer finished, but the program is not there. Log: {log}")
+    # The Edge update service stays in the background all the time and is useless under Wine.
+    for service in ("edgeupdate", "edgeupdatem"):
+        reg_add(log, rf"HKLM\System\CurrentControlSet\Services\{service}", "Start", "REG_DWORD", "4")
+    # Works around Wine bug 58921: otherwise WebView2 shows an empty window.
+    reg_add(log, r"HKCU\Software\Wine\AppDefaults\msedgewebview2.exe", "Version", "REG_SZ", "win7")
+
+
+FONTS_KEY = r"[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]"
+
+
+def setup_fonts(kit, log):
+    """Similar fonts in place of the Windows ones: without them NX draws symbols instead of letters and its pages have no text."""
+    made = fontalias.install(prefix() / "drive_c/windows/Fonts")
+    if "Arial" not in made and not (prefix() / "drive_c/windows/Fonts/arial.ttf").exists():
+        raise Problem("No ordinary fonts were found. Install them: sudo apt install fontconfig fonts-liberation fonts-dejavu-core")
+    lines = [f'"{name} (TrueType)"="{file}"' for name, (file, _) in made.items()]
+    reg = home() / "fonts.reg"
+    reg.write_text("\r\n".join(["Windows Registry Editor Version 5.00", "", FONTS_KEY, *lines, ""]), encoding="utf-16", newline="")
+    wine(["reg", "import", to_windows(reg)], log)
+    reg.unlink()
+    with open(log, "a", encoding="utf-8") as out:
+        out.writelines(f"font {name}: {source}\n" for name, (_, source) in made.items())
+
+
+def copy_print_script() -> Path:
+    script = home() / "print-pdf"  # separate from this folder, so that it can be moved
+    shutil.copy(HERE / "print-pdf.sh", script)
+    script.chmod(0o755)
+    return script
+
+
+def setup_printer(kit, log):
+    """A printer that saves PDFs in the documents folder. Without any printer NX crashes at the command Print."""
+    wine([to_windows(home() / "wine/tools/pdfprinter.exe"), str(copy_print_script())], log, limit=300)
+
+
+SETUP = (("prefix", "Windows environment", setup_prefix), ("dotnet48", ".NET Framework 4.8", setup_dotnet48),
+         ("windows", "Windows 11 mode", setup_windows), ("vcredist", "Visual C++", setup_vcredist),
+         ("desktop", ".NET Desktop 10", bundle("desktop", "Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/10.*")),
+         ("aspnet", "ASP.NET Core 10", bundle("aspnet", "Program Files/dotnet/shared/Microsoft.AspNetCore.App/10.*")),
+         ("fonts", "Fonts", setup_fonts), ("printer", "PDF printer", setup_printer),
+         ("webview2", "WebView2", setup_webview2))
+
+
+def cmd_setup(args):
+    need_wine()
+    if not args.accept_licenses:
+        raise Problem("Installing .NET, Visual C++ and WebView2 accepts the terms of Microsoft (links in the README). If you agree, add --accept-licenses")
+    done = load_config().get("setup", []) if (prefix() / "system.reg").exists() else []
+    if "vcredist" in done and wrong_vc():
+        done.remove("vcredist")
+    if all(key in done for key, _, _ in SETUP):
+        print("The environment is already prepared.")
+        return
+    need_closed()
+    root = args.kit.resolve() if args.kit else saved_kit()
+    kit = find_kit(root)
+    absent = [title for key, title, _ in SETUP if key in kit and not kit[key]]
+    if absent:
+        raise Problem(f"Missing in the installer: {', '.join(absent)}")
+    if (root / SUMS).exists():
+        files = {kit[key].relative_to(root).as_posix() for key, _, _ in SETUP if key in kit and key not in done}
+        need_intact(root, files, files)
+    log = new_log("setup")
+    print(f"Preparing the environment. Log: {log}", flush=True)
+    for key, title, action in SETUP:
+        if key in done:
+            print(f"  {title}: already done")
+            continue
+        started = time.monotonic()
+        print(f"  {title}...", end="", flush=True)
+        action(kit, log)
+        done = [*done, key]
+        save_config(setup=done)
+        print(f" done, {time.monotonic() - started:.0f} s", flush=True)
+    stop_wine()  # closes Edge's background programs
+    print("The environment is ready.")
+
+
+def cmd_check(args):
+    test_zip(args.zip)
+
+
+def kit_path(zip_path: Path) -> Path:
+    """The folder for this archive. Another archive with the same name gets a folder of its own."""
+    folder = home() / "kit" / zip_path.stem
+    if not folder.exists() or not zip_path.is_file():
+        return folder
+    sums = zip_sums(zip_path)
+    if (folder / SUMS).is_file() and json.loads((folder / SUMS).read_text(encoding="utf-8")) == sums:
+        return folder
+    return folder.with_name(f"{folder.name}-{hashlib.sha256(json.dumps(sums, sort_keys=True).encode()).hexdigest()[:8]}")
+
+
+def cmd_unpack(args):
+    src = args.zip.resolve()
+    dest = (args.to or kit_path(src)).resolve()
+    if dest.exists():
+        raise Problem(f"The folder already exists: {dest}. To check it: nx-linux verify")
+    extract_zip(src, dest)
+    print(f"Folder: {dest}")
+
+
+def cmd_verify(args):
+    installed = installed_exe() is not None and not args.folder
+    if installed:
+        need_7z()
+        if load_config().get("installing"):
+            raise Problem("The installation of NX is not finished. Repeat: nx-linux install FILE.zip")
+        if args.repair:
+            need_closed()
+        root, msi = installed_kit(args.kit)
+    else:
+        root = args.folder.resolve() if args.folder else saved_kit()
+    print(f"Installer: {root}", flush=True)
+    entries = msi.entries(load_config().get("features", ["ALL"])) if installed else []
+    if installed and not entries:
+        raise Problem("The installer names no files for the installed modules, so there is nothing to compare NX with.")
+    if (root / SUMS).exists() or not installed:
+        bad = verify_tree(root, needed=needed_archives(root, msi, entries) if installed else ())
+        print("\n".join(f"  damaged: {root}/{n}" for n in bad) or "The installer is intact.")
+        if bad:
+            return 1
+    else:
+        print("It was not unpacked by nx-linux unpack, so there is nothing to compare it with.")
+    if not installed:
+        return 0
+    left = check_installed(msi, entries, args.repair, new_backup())
+    if left and not args.repair:
+        print("Nothing was changed. If you did not change these files yourself, restore the originals: nx-linux verify --repair")
+    return 1 if left else 0
+
+
+def new_backup() -> Path:
+    return home() / "backup" / time.strftime("%Y%m%d-%H%M%S")
+
+
+def check_installed(msi, entries, write, backup=None) -> int:
+    """Compares the files of NX with the installer. With write=True puts the right copies in place and keeps the old ones in backup.
+
+    Returns how many files are still wrong."""
+    root = prefix() / "drive_c" / "Siemens" / NX_DIR
+    print(f"Comparing {len(entries)} NX files...", flush=True)
+    state = nxmsi.verify(entries, root)
+    absent, wrong = state.get("missing", []), state.get("bad", [])
+    # Where there is an MD5 the answer is known. Only the archive can tell for the rest: some files have no signature, for some it is wrong there too.
+    known = [] if write else [*absent, *(e for e in wrong if e.md5)]
+    skip = set(known)
+    rest = [e for group in state.values() for e in group if e not in skip]
+    done = nxmsi.settle(rest, root, msi.path, write, backup)
+    if done["same"]:
+        print(f"  without MD5 and signature, match the archive: {len(done['same'])}")
+
+    def show(title, group):
+        for e in group[:20]:
+            print(f"  {title}: {e.path}")
+        if len(group) > 20:
+            print(f"  and {len(group) - 20} more")
+
+    gone = set(absent)
+    show("missing", [e for e in known if e in gone])
+    show("different", [e for e in known if e not in gone] + done["differs"])
+    show("corrected", done["fixed"])
+    show("could NOT be compared with the archive", done["failed"])
+    left = len(known) + len(done["differs"]) + len(done["failed"])
+    print(f"Corrected: {len(done['fixed'])}, still wrong: {left}." if write or left else "All NX files are correct.")
+    if backup and backup.exists():
+        print(f"Previous copies: {backup}")
+    return left
+
+
+def router_finds_nx() -> bool:
+    """Whether the record exists by which ugs_router.exe finds NX."""
+    out = subprocess.run([str(wine_bin()), "reg", "query", r"HKLM\Software\Unigraphics Solutions\Installed Applications"],
+                         env=wine_env(), capture_output=True, text=True, errors="replace").stdout
+    return f"{NX_WIN_BASE}\\".lower() in out.lower()
+
+
+def cmd_install(args):
+    need_prefix()
+    need_7z()
+    need_closed()
+    cfg = load_config()
+    if not cfg.get("license"):
+        raise Problem("First set the licence server: nx-linux license port@server")
+    if not args.accept_licenses:
+        raise Problem("The silent installation accepts the terms of Siemens (link in the README). If you agree, add --accept-licenses")
+    src = args.source.resolve()
+    if src.is_dir():
+        kit_dir = src
+    else:
+        kit_dir = kit_path(src)
+        if not kit_dir.exists():
+            extract_zip(src, kit_dir)
+    if (kit_dir / SUMS).exists():
+        print("Checking the unpacked installer before the installation...", flush=True)
+        need_intact(kit_dir)
+    else:
+        print(f"Warning: there is no {SUMS} in the folder, so I did not check the installer itself. Installing from the ZIP is safer.", flush=True)
+    msi = nxmsi.Msi(find_kit(kit_dir)["msi"])
+    features = args.features.split(",") if args.features else PRESETS[args.preset]
+    features = features if "ALL" in features else list(dict.fromkeys([*REQUIRED, *features]))
+    need_version(msi)
+    known_features(msi, features)
+    entries = msi.entries(features)
+    if (kit_dir / SUMS).exists():
+        need_intact(kit_dir, only=(), needed=needed_archives(kit_dir, msi, entries))
+    log = new_log("install")
+    request = {"kit": str(kit_dir), "features": features, "language": args.language}
+    # The installer had finished and only the check after it was interrupted: no need to run it again.
+    if not (cfg.get("installing") == request and registered(msi)):
+        need_space(entries, spare=5e9, have=folder_size(nx_folder()))
+        save_config(installing=request)  # while this entry exists NX counts as not completely installed
+        print(f"Installing NX, this takes a while. Log: {log}", flush=True)
+        # INSTALLLEVEL: otherwise Wine switches off everything inside FEAT_OPTIONAL, even a feature named in ADDLOCAL.
+        wine(["msiexec", "/i", to_windows(msi.path), "/qn", "/L*v", r"C:\nx-msi.log", "INSTALLLEVEL=999",
+              f"ADDLOCAL={'ALL' if 'ALL' in features else ','.join(msi.with_parents(features))}", f"LANGUAGE={args.language}",
+              f"INSTALLDIR={NX_WIN_BASE}", f"LICENSESERVER={cfg['license']}"], log, ok=MSI_OK)
+    if not installed_exe():
+        raise Problem(f"The installer finished, but there is no ugraf.exe. See {prefix()}/drive_c/nx-msi.log")
+    if left := check_installed(msi, entries, write=True):
+        raise Problem(f"Files that could not be corrected: {left}. Repeat the same install command.")
+    if not router_finds_nx():
+        raise Problem(f"The files are there, but the installer did not register NX. See {prefix()}/drive_c/nx-msi.log")
+    save_config(**request, installing=None)
+    print("NX is installed. Start it: nx-linux run")
+
+
+def folder_size(folder: Path) -> int:
+    return sum(p.lstat().st_size for p in folder.rglob("*") if p.is_file())
+
+
+def need_space(entries, spare=1e9, have=0):
+    """have: how much of it is already on the disk."""
+    size, free = max(0, sum(e.size for e in entries) - have) + spare, shutil.disk_usage(prefix()).free
+    if free < size:
+        raise Problem(f"Not enough space: {size / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free.")
+
+
+def known_features(msi, features):
+    if unknown := set(features) - {"ALL"} - set(msi.features()):
+        raise Problem(f"There are no such modules: {', '.join(sorted(unknown))}")
+
+
+def cmd_add(args):
+    """Adds features to an installed NX: only new files, the rest is left alone."""
+    need_nx()
+    need_closed()
+    root, msi = installed_kit(args.kit)
+    new, old = args.features.split(","), load_config().get("features", ["ALL"])
+    known_features(msi, new)
+    if "ALL" in new:  # add cannot write the settings of the Siemens installer, for all modules that would be too many
+        raise Problem("add takes names of single modules. To get all of them, install NX again: nx-linux install FILE.zip --preset full --accept-licenses")
+    have = {e.path.lower() for e in msi.entries(old)}
+    entries = [e for e in msi.entries(new) if e.path.lower() not in have]
+    rows = 0 if "ALL" in old else msi.settings(new, old)
+    if not entries and rows:
+        raise Problem(f"These modules have no files of their own, only {rows} settings that the Siemens installer has to write. Install NX again together with them.")
+    if not entries:
+        print("These modules are already installed.")
+        return
+    need_space(entries)
+    if (root / SUMS).exists():
+        print("Checking the archives that are needed...", flush=True)
+        needed = needed_archives(root, msi, entries)
+        need_intact(root, needed, needed)
+    if left := check_installed(msi, entries, write=True, backup=new_backup()):
+        raise Problem(f"Files that could not be installed: {left}. Repeat the command.")
+    save_config(features=old if "ALL" in old else list(dict.fromkeys([*old, *new])))
+    if rows:
+        print(f"Warning: for these modules the Siemens installer would write {rows} more settings to the registry, add cannot do that.\n"
+              "If a module does not work, install NX again together with it.")
+    print("Done.")
+
+
+def license_text(servers) -> str:
+    return ";".join(f"{port}@{host}" for host, port in servers)
+
+
+def license_settings(server: str, bundle: str) -> dict:
+    """What to save. A bundle belongs to its server, so another server does not inherit it."""
+    old = load_config()
+    if bundle:
+        return {"license": server, "bundle": bundle}
+    if old.get("bundle") and old.get("license") != server:
+        print(f"The licence bundle {old['bundle']} belongs to the previous server, NX will not ask for it any more. To keep it: --bundle NAME")
+        return {"license": server, "bundle": None}
+    return {"license": server}
+
+
+def cmd_license(args):
+    servers = parse_license(args.server)
+    save_config(**license_settings(license_text(servers), args.bundle))
+    print("The address is saved.")
+    return try_servers(servers)
+
+
+def try_servers(servers) -> int:
+    failed = 0
+    for host, port in servers:
+        err = server_error(host, port)
+        failed += err is not None
+        print(f"  {port}@{host}: {err or 'answers'}")
+    return 1 if failed == len(servers) else 0
+
+
+def cmd_env(args):
+    """Variables for NX, for example the settings folder of a team."""
+    env = load_config().get("env", {})
+    for item in args.values:
+        name, eq, value = item.partition("=")
+        if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name.upper().startswith(("WINE", "LD_")):
+            raise Problem(f"Not understood: \"{item}\". It has to be NAME=VALUE, for example UGII_SITE_DIR=/home/me/settings")
+        env.pop(name, None)
+        if value:
+            env[name] = value
+    if args.values:
+        save_config(env=env)
+    print("\n".join(f"{k}={v}" for k, v in env.items()) or "No variables are set.")
+
+
+def nx_env(debug="") -> dict:
+    # NX does not understand Linux paths, so values like /folder become Z:\folder.
+    own = {k: ";".join(to_windows(x) if x.startswith("/") else x for x in v.split(";")) for k, v in load_config().get("env", {}).items()}
+    # NX usually keeps its log only after an error. We always need it: it shows how the work ended.
+    return {**wine_env(debug=debug), "UGII_BASE_DIR": NX_WIN_BASE, "UGII_ROOT_DIR": NX_WIN_BASE + "\\UGII\\",
+            "UGII_KEEP_SYSTEM_LOG": "yes", **own}
+
+
+def need_nx() -> Path:
+    need_prefix()
+    exe = installed_exe()
+    if not exe:
+        raise Problem("NX is not installed. First run: nx-linux install FILE.zip")
+    if load_config().get("installing"):
+        raise Problem("The installation of NX was interrupted and is not finished. Repeat: nx-linux install FILE.zip")
+    return exe
+
+
+# The steps of tests/nx/check.py. It is a success only if all of them are done.
+TRY_STEPS = ("new", "model", "save", "stepfile", "parasolid", "drawing", "pdf", "save", "reopen")
+
+
+def cmd_try(_):
+    """NX makes a part, a drawing, a PDF and a STEP file by itself, without a window. Needs the licence server."""
+    exe = need_nx()
+    not_changing()
+    save_config(unchecked=True)  # until everything has worked
+    log, out = new_log("try"), home() / "try"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    print(f"NX is running without a window, this takes up to a minute. Log: {log}", flush=True)
+    command = [rf"{NX_WIN_BASE}\{exe.parent.name}\run_journal.exe", to_windows(HERE / "tests/nx/check.py"), "-args", to_windows(out)]
+    run_id = f"{os.getpid()}-{time.time()}"  # this mark shows which programs the check has started
+    code = None
+    with open(log, "ab") as f:
+        try:
+            code = subprocess.run([str(wine_bin()), *command], env={**nx_env(), "NX_LINUX_TRY": run_id}, cwd=out, stdout=f,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=600).returncode
+        except subprocess.TimeoutExpired:
+            for pid in nx_programs(f"NX_LINUX_TRY={run_id}"):  # only our own: an NX with unsaved work may be open next to it
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            print("The check did not finish within 10 minutes, I stopped it.")
+    result = out / "result.txt"
+    text = result.read_text(encoding="utf-8") if result.exists() else ""
+    print(text.removesuffix("end\n"), end="")
+    if "FAIL" in text:
+        raise Problem(f"Some checks failed. Log: {log}")
+    if not text.endswith("end\n") or tuple(re.findall(r"^ok   (\w+)", text, re.M)) != TRY_STEPS:
+        raise Problem(f"NX did not get to the end of the check. Is the licence server reachable? Log: {log}")
+    if code != 0:
+        raise Problem(f"All steps worked, but NX did not close properly afterwards. Log: {log}")
+    save_config(unchecked=None)
+    print(f"NX models, draws and saves correctly. Files of this check: {out}\n"
+          "This check does not open the window or the 3D view, look at those yourself: nx-linux run")
+
+
+def nx_logs() -> list:
+    """The logs of NX itself (syslog), latest first."""
+    logs = (prefix() / "drive_c/users").glob("*/AppData/Local/Temp/*.syslog")
+    return sorted((p for p in logs if re.fullmatch(r"[^.]+", p.stem) and not p.name.startswith("ugs_router")),
+                  key=lambda p: -p.stat().st_mtime)
+
+
+def crashed(log: Path) -> bool:
+    return "End of session" not in log.read_text(encoding="utf-8", errors="replace")[-20000:]
+
+
+def cmd_run(args):
+    exe = need_nx()
+    not_changing()
+    env = nx_env(args.debug)
+    files = []
+    for f in args.files:
+        if not Path(f).exists():
+            raise Problem(f"File not found: {f}")
+        files.append(to_windows(f))
+    log = new_log("run")
+    print(f"Starting NX. Log: {log}", flush=True)
+    cwd = Path(args.files[0]).resolve().parent if args.files else Path.home()
+    # ugraf.exe does not open files from the command line. ugs_router.exe does, like a double click in Windows:
+    # it hands the part to a running NX or starts a new one.
+    router = rf"{NX_WIN_BASE}\{exe.parent.name}\ugs_router.exe"
+    commands = [[router, "-ug", "-use_file_dir", f] for f in files] or [[rf"{NX_WIN_BASE}\{exe.parent.name}\{exe.name}", "-nx"]]
+    code, started, before = 0, time.time(), set(nx_programs())
+    for old in nx_logs()[30:] if not before else []:  # NX now leaves a log after every run
+        with contextlib.suppress(FileNotFoundError):
+            with open(old, "rb") as f:
+                own = b"system log created by" in f.read(2000)  # another program may use the same ending
+            if own:
+                old.unlink()
+    try:
+        with open(log, "ab") as out:
+            for command in commands:
+                # A session of its own: Ctrl+C or closing the terminal must not close NX.
+                code = subprocess.Popen([str(wine_bin()), *command], env=env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, start_new_session=True).wait() or code
+        if files and not before and not code and not wait_for_nx():
+            raise Problem(f"NX did not appear. To examine it: nx-linux diagnose\nLog: {log}")
+    except KeyboardInterrupt:
+        print("\nNX keeps running, close it in its own window.")
+        return 0
+    if not before and (own := [p for p in nx_logs() if p.stat().st_mtime >= started]) and crashed(own[0]):
+        raise Problem(f"NX closed with an error. To examine it: nx-linux diagnose\nNX log: {own[0]}")
+    if code:
+        raise Problem(f"NX did not start or closed with code {code}. To examine it: nx-linux diagnose")
+    return 0
+
+
+def wait_for_nx(start=90) -> bool:
+    """ugs_router.exe only starts NX and ends at once. Waits until NX appears and then until it is closed."""
+    seen, until = False, time.monotonic() + start
+    while True:
+        alive = "ugraf.exe" in nx_programs().values()
+        if not alive and (seen or time.monotonic() > until):
+            return seen
+        seen = seen or alive
+        time.sleep(3)
+
+
+def cmd_diagnose(args):
+    # The logs of the Wine build (build-*) do not matter here: we need the last installation or NX run.
+    logs = (home() / "logs").glob("2*-*.log")
+    log = args.log or max(logs, key=lambda p: p.stat().st_mtime, default=None)
+    if not log:
+        raise Problem("There are no logs yet.")
+    print(f"Wine log: {log}")
+    result = diagnose(Path(log).read_text(encoding="utf-8", errors="replace"))
+    for title, items in result.items():
+        print(f"\n{title}:")
+        for name, count in items:
+            print(f"  {count:5}  {name}")
+    if not result:
+        print("No Wine errors found.")
+    if args.log or not (own := nx_logs()):
+        return
+    print(f"\nLast NX log: {own[0]}")
+    if nx_programs():
+        print("NX is open now, its log is still being written.")
+    elif not crashed(own[0]):
+        print("NX closed normally.")
+    else:
+        print("NX did not close by itself: it crashed or was stopped. Last errors in the log:")
+        text = own[0].read_text(encoding="utf-8", errors="replace").splitlines()
+        # Lines about the licence are not shown: they contain the server address and names.
+        errors = [t.strip() for t in text if re.search(r"\*\*\* EXCEPTION|access violation|fatal", t, re.I)
+                  and not re.search(r"licen[cs]e|lmldr|\d+@", t, re.I)]
+        print("\n".join(f"  {t[:200]}" for t in errors[-8:]) or "  there are no entries about errors")
+
+
+def cmd_stop(_):
+    if not wine_bin("wineserver").exists():
+        raise Problem("Our Wine is not built, there is nothing to stop.")
+    stop_wine()
+    print("NX is stopped.")
+
+
+def quote_exec(path) -> str:
+    return '"' + re.sub(r'(["`$\\])', r"\\\1", str(path)).replace("%", "%%") + '"'
+
+
+def cmd_integrate(args):
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    app = data / "applications" / "nx-linux.desktop"
+    mime = data / "mime" / "packages" / "nx-linux.xml"
+    command, target = Path.home() / ".local/bin/nx-linux", home() / "app/nx-linux"
+    ours = command.is_symlink() and Path(os.readlink(command)) == target  # a file of somebody else stays as it is
+    if args.remove:
+        app.unlink(missing_ok=True)
+        mime.unlink(missing_ok=True)
+        if ours:
+            command.unlink()
+    else:
+        if not installed_exe():
+            raise Problem("NX is not installed yet.")
+        own = home() / "app"  # the icon must not depend on the folder this command was started from
+        if HERE != own:
+            fresh = home() / "app.new"
+            shutil.rmtree(fresh, ignore_errors=True)
+            for name in program_files(HERE):
+                (fresh / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(HERE / name, fresh / name)
+            shutil.rmtree(own, ignore_errors=True)
+            fresh.rename(own)
+        if (home() / "print-pdf").exists():
+            copy_print_script()
+        app.parent.mkdir(parents=True, exist_ok=True)
+        mime.parent.mkdir(parents=True, exist_ok=True)
+        place = f"env {quote_exec(f'NX_LINUX_HOME={home()}')} " if os.environ.get("NX_LINUX_HOME") else ""
+        app.write_text("[Desktop Entry]\nType=Application\nName=Siemens NX 2606\nComment=CAD\n"
+                       f"Exec={place}{quote_exec(own / 'nx-linux')} run --window %F\nIcon=applications-engineering\n"
+                       "Categories=Graphics;Engineering;\nMimeType=application/x-siemens-nx-part;\n"
+                       "StartupWMClass=ugraf.exe\n", encoding="utf-8")
+        mime.write_text('<?xml version="1.0" encoding="UTF-8"?>\n'
+                        '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+                        '  <mime-type type="application/x-siemens-nx-part">\n'
+                        '    <comment>Siemens NX part</comment>\n    <glob pattern="*.prt"/>\n'
+                        "  </mime-type>\n</mime-info>\n", encoding="utf-8")
+        if not os.environ.get("NX_LINUX_HOME") and not os.path.lexists(command):
+            command.parent.mkdir(parents=True, exist_ok=True)
+            command.symlink_to(target)
+            ours = True
+        if ours and not shutil.which("nx-linux"):
+            print("The command nx-linux works in the terminal after you log in again.")
+    for tool, folder in (("update-mime-database", data / "mime"), ("update-desktop-database", data / "applications")):
+        if shutil.which(tool) and folder.is_dir():
+            subprocess.run([tool, str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print("The menu entry is removed." if args.remove else "The NX entry is in the menu.")
+
+
+# ---------- the whole installation in one command ----------
+
+RUNTIME = ("libx11-6", "libxext6", "libxcomposite1", "libxcursor1", "libxfixes3", "libxi6", "libxinerama1", "libxrandr2", "libxrender1",
+           "libxxf86vm1", "libgl1", "libegl1", "libgl1-mesa-dri", "libglx-mesa0", "libegl-mesa0", "libvulkan1", "mesa-vulkan-drivers", "libfreetype6",
+           "libfontconfig1", "libgnutls30t64", "libdbus-1-3", "libcups2t64", "libudev1", "libkrb5-3", "libgssapi-krb5-2")
+TOOLS = ("7zip", "ghostscript", "mesa-utils", "fontconfig", "fonts-liberation", "fonts-dejavu-core")
+CHOICES = (("design", "parts, assemblies, drawings, file exchange"), ("cam", "the same and machining"),
+           ("sim", "parts, assemblies, drawings and simulation: strength, heat, flow"),
+           ("standard", "the usual choice of the Siemens installer and simulation"), ("full", "everything, 44 GB"))
+TERMS = (("Visual C++", "https://visualstudio.microsoft.com/license-terms/"),
+         (".NET Framework 4.8", "the file eula.rtf inside its installer. Microsoft allows it only for people who have a Windows licence"),
+         (".NET", "https://github.com/dotnet/core/blob/main/license-information-windows.md"),
+         ("WebView2", "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"), ("Siemens", "https://www.siemens.com/sw-terms"))
+
+
+def ask(question, default="") -> str:
+    try:
+        return input(question + (f" [{default}]" if default else "") + ": ").strip() or default
+    except EOFError:
+        raise Problem("There are questions, but nobody to answer them. Give everything at once: nx-linux start FILE.zip --license port@server "
+                      "--preset design --accept-licenses")
+
+
+def agree(question) -> bool:
+    return ask(question).lower() in ("y", "yes")
+
+
+def choose_zip() -> Path:
+    folder = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True).stdout.strip() if shutil.which("xdg-user-dir") else ""
+    here = sorted(Path(folder or Path.home() / "Downloads").glob("Siemens*.zip"), key=lambda p: p.stat().st_mtime)
+    while True:
+        answer = ask("ZIP with the NX installer, you can drag the file into this window", str(here[-1]) if here else "")
+        # A terminal inserts a dropped file in quotes, with \\ before spaces or as file://
+        answer = unquote(answer[7:]) if answer.startswith("file://") else answer.strip("'\"").replace("\\ ", " ")
+        path = Path(answer).expanduser()
+        try:
+            if not path.is_file():
+                raise Problem(f"File not found: {path}")
+            inspect_zip(path)
+            return path.resolve()
+        except Problem as e:
+            print(f"  {e}")
+
+
+def choose_license() -> str:
+    print("Your IT department knows the address of the licence server. On a Windows PC where NX works it is in the variable "
+          "SPLM_LICENSE_SERVER.\n"
+          "It has to be a server, a licence file does not work here.")
+    while True:
+        text = ask("Licence server, port@server", load_config().get("license", ""))
+        try:
+            servers = parse_license(text)
+        except Problem as e:
+            print(f"  {e}")
+            continue
+        errors = [server_error(host, port) for host, port in servers]
+        if not all(errors):
+            print("  The server answers.")
+            return license_text(servers)
+        print(f"  {errors[0]}")
+        if agree("  Continue with this address anyway? (y/n)"):
+            return license_text(servers)
+
+
+def choose_preset() -> str:
+    print("What to install:")
+    for i, (name, text) in enumerate(CHOICES, 1):
+        print(f"  {i}. {name}: {text}")
+    while True:
+        answer = ask("Number or name", "1")
+        for i, (name, _) in enumerate(CHOICES, 1):
+            if answer in (str(i), name):
+                return name
+
+
+def absent_packages(names) -> list:
+    out = subprocess.run(["dpkg-query", "-W", "-f", "${Package} ${Status}\n", *names], capture_output=True, text=True).stdout
+    have = {row.split()[0] for row in out.splitlines() if row.endswith("ok installed")}
+    return [n for n in names if n not in have]
+
+
+def system_command() -> str:
+    """One command for sudo: missing packages and ntsync. An empty string if everything is there."""
+    names = list(TOOLS)
+    if ready_made():
+        names += RUNTIME
+    elif not wine_ready():
+        names += subprocess.run(["bash", str(HERE / "build-wine.sh"), "--packages"], capture_output=True, text=True, check=True).stdout.split()
+    parts = []
+    if not shutil.which("dpkg-query") or absent_packages(["dpkg"]):
+        print(f"This is not Ubuntu or Debian. Install yourself what is called here: {' '.join(names)}")
+    elif missing := absent_packages(names):
+        parts.append(f"apt-get update && apt-get install -y --no-install-recommends {' '.join(missing)}")
+    if not os.path.exists("/dev/ntsync") and shutil.which("modinfo") and not subprocess.run(["modinfo", "ntsync"], capture_output=True).returncode:
+        parts.append("{ echo ntsync > /etc/modules-load.d/ntsync.conf && modprobe ntsync || true; }")  # NX also works without it
+    return " && ".join(parts)
+
+
+def need_version(msi):
+    version = msi.product()[1]
+    if not version.startswith("26.06."):
+        raise Problem(f"This is NX version {version}, but nx-linux was made and tested only for 2606.")
+
+
+def check_before_start(zip_path, kit_dir: Path, preset: str):
+    """Screen, version and disk space, before anything is unpacked."""
+    if shutil.which("glxinfo") and "OpenGL renderer" not in graphics():
+        raise Problem("There is no access to the screen or to OpenGL. Run this command in a terminal on the desktop, not over SSH.")
+    size = 0
+    with tempfile.TemporaryDirectory(dir=home()) as tmp:
+        if kit_dir.exists():
+            msi = nxmsi.Msi(find_kit(kit_dir)["msi"])
+        else:
+            size = inspect_zip(zip_path) * 1.1
+            with zipfile.ZipFile(zip_path) as z:
+                inner = next((i for i in z.infolist() if re.search(r"(^|[/\\])siemens(nx|designcenter)\.msi$", i.filename, re.I)), None)
+                if not inner:
+                    raise Problem(f"SiemensNX.msi or SiemensDesigncenter.msi was not found in {zip_path}")
+                inner.filename = "nx.msi"
+                msi = nxmsi.Msi(Path(z.extract(inner, tmp)))
+        need_version(msi)
+        done = installed_exe() and not load_config().get("installing")
+        entries = [] if done else msi.entries(PRESETS[preset] if preset == "full" else [*REQUIRED, *PRESETS[preset]])
+        size += max(0, sum(e.size for e in entries) - folder_size(nx_folder()))
+    size += (2e9 if done else 5e9) + (0 if wine_ready() else 1e9 if ready_made() else 5e9)
+    free = shutil.disk_usage(home()).free
+    print(f"Disk space: {size / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free.")
+    if free < size:
+        raise Problem("Not enough disk space. Free some or choose a smaller preset and repeat: nx-linux start")
+
+
+def child(argv) -> int:
+    """A step of the installation as a separate program. Ctrl+C goes to it, and we wait until it has finished."""
+    old = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        return subprocess.run([sys.executable, str(HERE / "nx-linux"), *argv]).returncode
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def update():
+    """NX is installed. If nx-linux is newer, updates Wine and the program behind the menu icon."""
+    own = home() / "app"
+    if own.is_dir() and version_in(own) > version_in(HERE):
+        raise Problem("A newer version of nx-linux is already installed, this folder holds an older one. Start NX: nx-linux run")
+    if not wine_ready() and agree("This version of nx-linux needs a new Wine. Install it now? (y/n)"):
+        install_packages(system_command())
+        if code := child(["build"]):
+            return code
+    if HERE != own.resolve() and (not own.is_dir() or program_files(own) != program_files(HERE)):
+        if code := child(["integrate"]):
+            return code
+    print("NX is already installed. Start it: nx-linux run")
+    if load_config().get("unchecked"):
+        print("Its last check did not succeed. When the licence server is reachable, repeat: nx-linux try")
+    return 0
+
+
+def install_packages(system: str):
+    if system:
+        print(f"\nYour password is needed to install system packages. The command:\n  sudo sh -c '{system}'", flush=True)
+        if subprocess.run(["sudo", "sh", "-c", system]).returncode:
+            raise Problem("The system packages were not installed, the reason is above. Then repeat: nx-linux start")
+
+
+def cmd_start(args):
+    """Asks the questions and goes through the whole installation. An interrupted one continues where it stopped."""
+    plan = load_config().get("start")
+    if not plan and installed_exe() and not load_config().get("installing"):
+        given = {"FILE.zip": args.zip, "--license": args.license, "--bundle": args.bundle, "--preset": args.preset}
+        if unused := [name for name, value in given.items() if value]:
+            print(f"NX is already installed, so start does not use: {', '.join(unused)}.\n"
+                  "Another licence server: nx-linux license port@server\n"
+                  "Other modules: nx-linux install FILE.zip --preset NAME --accept-licenses")
+        return update()
+    if platform.machine() != "x86_64" or "sse4_2" not in Path("/proc/cpuinfo").read_text():
+        raise Problem("An x86-64 processor with SSE4.2 is needed, almost every one since 2011 has it.")
+    resumed = bool(plan)
+    if resumed:
+        print("Continuing the interrupted installation.")
+    else:
+        plan = {}
+        print("Installing Siemens NX 2606. You need the ZIP with the installer and the address of your licence server.\n")
+    # What the command says goes before what was saved. The ZIP may have been moved, then we ask for it again.
+    if args.zip:
+        inspect_zip(args.zip)
+        plan |= {"zip": str(args.zip.resolve()), "kit": str(kit_path(args.zip.resolve()))}
+    elif not plan or not (Path(plan["kit"]).exists() or Path(plan["zip"]).is_file()):
+        if resumed:
+            print(f"The file is gone: {plan['zip']}")
+        zip_path = None if saved_kits() else choose_zip()
+        plan |= {"zip": str(zip_path or ""), "kit": str(kit_path(zip_path) if zip_path else saved_kit())}
+    settings = {}  # saved only after the terms are accepted
+    if args.license:
+        servers = parse_license(args.license)
+        settings = license_settings(license_text(servers), args.bundle)
+        try_servers(servers)
+    elif not resumed:
+        server = choose_license()
+        settings = license_settings(server, args.bundle or ask("Licence bundle, for example ACD11. If you do not know it, press Enter"))
+    if args.preset or "preset" not in plan:
+        plan["preset"] = args.preset or choose_preset()
+    system = system_command()
+    if not plan.get("accepted"):
+        print("\n"
+              f"The rest runs by itself, about {'half an hour' if wine_ready() or ready_made() else 'an hour or longer'}: "
+              "Wine, unpacking, Microsoft components, NX, a short check.\n"
+              "You can interrupt it and continue with the same command. The terms that you accept:")
+        for title, url in TERMS:
+            print(f"  {title}: {url}")
+        if not args.accept_licenses and not agree("Accept the terms and start? (y/n)"):
+            print("Nothing was changed.")
+            return
+        plan["accepted"] = True
+    save_config(start=plan, **settings)
+    install_packages(system)
+    need_7z()  # the next check already reads the installer with it
+    zip_path, kit_dir = Path(plan["zip"]), Path(plan["kit"])
+    try:
+        check_before_start(zip_path, kit_dir, plan["preset"])
+    except Problem:
+        save_config(start=None)  # otherwise the next run would repeat the same answers and stop at the same point
+        raise
+    done = load_config().get("setup", [])
+    steps = (("Wine with the fixes for NX", ["build"], wine_ready()),
+             ("Unpacking the installer", ["unpack", str(zip_path)], kit_dir.exists()),
+             ("Microsoft components", ["setup", "--kit", str(kit_dir), "--accept-licenses"], all(key in done for key, _, _ in SETUP) and not wrong_vc()),
+             ("Installing NX", ["install", str(kit_dir), "--preset", plan["preset"], "--accept-licenses"],
+              installed_exe() is not None and not load_config().get("installing")),
+             ("Menu entry", ["integrate"], False), ("Checking NX without a window", ["try"], False))
+    for i, (title, argv, ready) in enumerate(steps, 1):
+        print(f"\n[{i}/{len(steps)}] {title}" + (": already done" if ready else ""), flush=True)
+        code = 0 if ready else child(argv)
+        if code == 130:
+            print("\nInterrupted. To continue: nx-linux start")
+            return code
+        if code and argv == ["try"]:
+            save_config(start=None)
+            raise Problem("NX is installed, but the check failed, the reason is above. When the licence server is reachable, repeat: nx-linux try")
+        if code:
+            raise Problem("This step failed, the reason is above. When it is corrected, repeat: nx-linux start")
+    save_config(start=None)
+    print("\nEverything is ready. NX is in the application menu, from the terminal: nx-linux run")
+    if not load_config().get("bundle"):
+        print("If NX says \"There are no licenses available\": File > Utilities > Select Bundles, choose your bundles and restart NX.")
+
+
+def show_window(text):
+    """A program started from the icon has no terminal to write to, a window shows the error."""
+    for tool in (["kdialog", "--title", "Siemens NX", "--error", text], ["zenity", "--error", "--title=Siemens NX", "--no-markup", f"--text={text}"],
+                 ["notify-send", "Siemens NX", text]):
+        if shutil.which(tool[0]):
+            subprocess.run(tool, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            break
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="nx-linux", description="Siemens NX on Linux")
+    p.add_argument("--version", action="version", version=f"nx-linux {VERSION}")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    def add(name, func, text, lock=False):
+        c = sub.add_parser(name, help=text, description=text)
+        c.set_defaults(func=func, lock=lock, window=False)
+        return c
+
+    c = add("start", cmd_start, "the whole installation: asks a few questions and does everything in order")
+    c.add_argument("zip", nargs="?", type=Path)
+    c.add_argument("--license", help="port@server")
+    c.add_argument("--bundle", help="licence bundle, for example ACD11")
+    c.add_argument("--preset", choices=PRESETS)
+    c.add_argument("--accept-licenses", action="store_true", help="do not ask, accept the terms of Microsoft and Siemens")
+    add("doctor", cmd_doctor, "check the computer and show what is missing")
+    c = add("build", cmd_build, "install our own Wine with the fixes: download it or compile it", lock=True)
+    c.add_argument("--compile", action="store_true", help="compile it on this computer")
+    c.add_argument("--file", type=Path, help="use an archive with a finished Wine")
+    c.add_argument("--jobs", type=int)
+    c.add_argument("--fresh", action="store_true", help="start from clean source code")
+    c.add_argument("--previous", action="store_true", help="go back to the Wine that was installed before the last build")
+    c = add("setup", cmd_setup, "prepare the environment (.NET, Visual C++, WebView2)", lock=True)
+    c.add_argument("--kit", type=Path, help="folder of the installer, if it was not unpacked by unpack")
+    c.add_argument("--accept-licenses", action="store_true")
+    add("check", cmd_check, "check that the ZIP is not damaged").add_argument("zip", type=Path)
+    c = add("unpack", cmd_unpack, "unpack the ZIP and compare every file with the disk", lock=True)
+    c.add_argument("zip", type=Path)
+    c.add_argument("--to", type=Path, help="where to unpack")
+    add("try", cmd_try, "check NX at work: part, drawing, PDF, STEP")
+    c = add("verify", cmd_verify, "compare the installer and the installed NX with the Siemens archive", lock=True)
+    c.add_argument("folder", nargs="?", type=Path, help="check only this folder of the installer")
+    c.add_argument("--repair", action="store_true", help="restore the original files, keep the replaced ones in the folder backup")
+    c.add_argument("--kit", type=Path, help="folder of the installer, if it is in another place")
+    c = add("license", cmd_license, "set the licence server")
+    c.add_argument("server", help="port@server")
+    c.add_argument("--bundle", help="licence bundle, for example ACD11")
+    c = add("install", cmd_install, "install NX from a ZIP or a folder", lock=True)
+    c.add_argument("source", type=Path)
+    c.add_argument("--preset", default="design", choices=PRESETS,
+                   help="design: parts, assemblies, drawings; cam: also machining; sim: also simulation; standard: the usual installation and simulation; full: everything")
+    c.add_argument("--features", help="your own list of modules separated by commas, for example FEAT_NXPLATFORM,FEAT_DRAFTING")
+    c.add_argument("--language", default="english", choices=LANGUAGES)
+    c.add_argument("--accept-licenses", action="store_true")
+    c = add("add", cmd_add, "add modules to the installed NX", lock=True)
+    c.add_argument("features", help="separated by commas, for example FEAT_NXTMG")
+    c.add_argument("--kit", type=Path, help="folder of the installer, if it is in another place")
+    c = add("env", cmd_env, "show or set variables for NX, for example UGII_SITE_DIR")
+    c.add_argument("values", nargs="*", metavar="NAME=VALUE", help="an empty value removes the variable")
+    c = add("run", cmd_run, "start NX")
+    c.add_argument("files", nargs="*")
+    c.add_argument("--debug", nargs="?", const="+timestamp,+pid,+loaddll,+seh", default="", metavar="CHANNELS",
+                   help="detailed log, NX is slower; channels as in WINEDEBUG")
+    c.add_argument("--window", action="store_true", help="show errors in a window, not in the terminal")
+    add("diagnose", cmd_diagnose, "examine the last log").add_argument("log", nargs="?", type=Path)
+    add("stop", cmd_stop, "close a frozen NX, unsaved work is lost")
+    add("integrate", cmd_integrate, "add a menu entry and open .prt files").add_argument("--remove", action="store_true")
+    args = p.parse_args(argv)
+    if not args.cmd:
+        p.print_help()
+        print("\nBegin with this: nx-linux start")
+        return 0
+    try:
+        with alone(args.cmd + " --repair" * getattr(args, "repair", False)) if args.lock else contextlib.nullcontext():
+            return args.func(args) or 0
+    except (Problem, OSError, subprocess.CalledProcessError) as e:  # OSError: for example a full disk
+        print(f"Error: {e}", file=sys.stderr)
+        if args.window:
+            show_window(str(e))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

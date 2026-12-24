@@ -1,0 +1,21 @@
+Subject: msi: do not crash if a DrLocator row is missing
+Date: 2026-12-23
+Changes Wine 11.23. Licence: LGPL-2.1-or-later, like Wine.
+Written for nx-linux with the help of an AI (Claude).
+
+msi: Don't write past the list when a signature has no DrLocator.
+
+After a loop that finds nothing the cursor points to the list head inside the
+package, not to NULL. Setting Seen then overwrote other fields of the package.
+
+--- a/dlls/msi/appsearch.c
++++ b/dlls/msi/appsearch.c
+@@ -1002,7 +1002,7 @@
+         if (!wcscmp( sig->Name, locator->Signature )) break;
+     }
+ 
+-    if (!locator)
++    if (&locator->entry == &package->drlocators)
+     {
+         TRACE("failed to find DrLocator for %s\n", debugstr_w(sig->Name));
+         goto done;
