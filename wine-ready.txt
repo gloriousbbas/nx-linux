@@ -1,2 +1,3 @@
 # Finished builds of Wine that nx-linux build downloads: build-wine.sh --tag, SHA-256, address.
 # Without a line for the current tag Wine is compiled on the user's computer.
+d8c0718d61 643fc8cc25806e0b66c7727b3be71cd11cadc7bfbc5b34a9bf2c2e355051511b https://github.com/gloriousbbas/nx-linux/releases/download/wine-d8c0718d61/nx-linux-wine-11.23-d8c0718d61.tar.xz
