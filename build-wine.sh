@@ -115,7 +115,7 @@ fi
 if ! nice -n 10 make -j"$JOBS" >>"$log" 2>&1; then
     tail -n 200 "$log" | grep -E 'error:|Error [0-9]|Killed' | tail -n 15 >&2 || true
     die "the build failed, the whole log: $log
-The same command continues where it stopped. If the memory ran out, use fewer jobs: nx-linux build --jobs 2"
+The same command continues where it stopped. If the memory ran out, use fewer jobs: ./nx-linux build --jobs 2"
 fi
 if [ -t 1 ]; then
     kill $percent 2>/dev/null || true

@@ -381,6 +381,27 @@ class Flow(Base):
             self.assertEqual(self.start(["29000@localhost", "y", "", "1", "y"], system="true")[0], 0)
         checked.assert_called_once()
 
+    def test_wrong_answers_are_explained(self):
+        """A wrong path is not a damaged archive, and a wrong number does not repeat the question without a word."""
+        (self.dir / "folder").mkdir()
+        shutil.rmtree(self.home / "kit")
+        z = self.kit_zip()
+        with mock.patch.dict(os.environ, HOME=str(self.dir)):  # otherwise it suggests a ZIP from the real download folder
+            code, text = self.start(["", str(self.dir / "folder"), str(self.dir / "none.zip"), str(z), "29000@localhost", "y", "", "7", "1", "n"])
+        self.assertEqual((code, self.steps), (0, []), text)
+        for part in ("Give the path of the ZIP file.", "Is a directory", "No such file", "a number from 1 to 5", "Nothing was changed"):
+            self.assertIn(part, text)
+        self.assertNotIn("Download it again", text)
+        self.assertNotIn("Download it again", self.run_nx("check", self.dir / "none.zip")[1])
+
+    def test_damaged_installer_in_a_good_zip_does_not_stick(self):
+        given = ("--license", "29000@localhost", "--preset", "design", "--accept-licenses")
+        with mock.patch.object(nxmsi, "Msi", side_effect=subprocess.CalledProcessError(2, ["7z"])):
+            code, text = self.start([], *given)
+        self.assertEqual((code, self.steps), (1, []))
+        self.assertIn("probably damaged", text)
+        self.assertNotIn("start", nx.load_config())
+
     def test_start_continues_after_a_break(self):
         given = ("--license", "29000@localhost", "--preset", "design", "--accept-licenses")
         self.assertEqual(self.start([], *given, system="fail")[0], 1)
@@ -529,8 +550,9 @@ class Flow(Base):
                 self.assertEqual(nx.choose_zip(), z.resolve())
 
     def test_system_packages_are_installed_at_once(self):
-        with mock.patch.object(nx, "absent_packages", lambda names: [n for n in names if n in ("7zip", "gcc")]):
-            self.assertIn("install -y --no-install-recommends 7zip", nx.system_command())
+        with (mock.patch.object(nx, "absent_packages", lambda names: [n for n in names if n in ("7zip", "gcc")]),
+              mock.patch.object(nx, "ready_made", lambda: None)):
+            self.assertIn("install -y --no-remove --no-install-recommends 7zip", nx.system_command())
             self.assertNotIn("gcc", nx.system_command())  # Wine is there, no compiler needed
             shutil.rmtree(self.home / "wine")
             self.assertIn(" 7zip gcc", nx.system_command())
@@ -542,7 +564,7 @@ class Flow(Base):
         (self.home / "wine/share").write_text("old")
         self.assertEqual(self.run_nx("build", "--previous")[0], 1)
         with mock.patch.object(nx.subprocess, "run", self.builder()):
-            self.assertEqual(self.run_nx("build")[0], 0)
+            self.assertEqual(self.run_nx("build", "--compile")[0], 0)
         for expected in ("old", "new"):
             self.assertEqual(self.run_nx("build", "--previous")[0], 0)
             self.assertEqual((self.home / "wine/share").read_text(), expected)
@@ -825,6 +847,21 @@ class Flow(Base):
         self.assertEqual(subprocess.run(["bash", app / "build-wine.sh", "--tag"], capture_output=True, text=True).stdout.strip(), nx.wine_tag())
         self.assertLessEqual({"pack-wine.sh", "pdfprinter.c", "LICENSE", "NOTICE.md", "tests/nx/check.py", "dotnet-loader/mscoree.def"}, names)
 
+    def test_messages_name_a_command_that_exists(self):
+        """Before integrate there is no command nx-linux, and afterwards it may belong to another copy of the program."""
+        self.ready(install=True)
+        program, bin_dir = self.dir / "program", self.dir / "bin"
+        shutil.copytree(nx.HERE, program, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        bin_dir.mkdir()
+        env = {**os.environ, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+
+        def called(folder):
+            return re.search(r"right: (\S+) ", subprocess.run([folder / "nx-linux"], capture_output=True, text=True, env=env).stdout.replace("with this:", "right:"))[1]
+        self.assertEqual(called(program), "./nx-linux")
+        (bin_dir / "nx-linux").symlink_to(program / "nx-linux")
+        self.assertEqual(called(program), "nx-linux")
+        self.assertEqual(called(nx.HERE), "./nx-linux")
+
     def test_command_for_the_terminal(self):
         self.ready(install=True)
         (self.dir / "data").mkdir()
@@ -853,7 +890,9 @@ class Flow(Base):
         self.ready(install=True)
         self.assertEqual(self.run_nx("run")[0], 0)
         self.assertIn("NX closed normally", self.run_nx("diagnose")[1])
-        log = "*** EXCEPTION: Error code 5 in line 1 of model.c\n*** EXCEPTION: Error code 3 in lmldr.c 29000@secret.example\n"
+        log = "*** EXCEPTION: Error code 5 in line 1 of model.c\n*** EXCEPTION: Error code 3 in lmldr.c 29000@secret.example\n" \
+              "fatal: no answer from server1.secret.example\nfatal: SERVER1 refused\n"
+        nx.save_config(license="29000@server1.secret.example")
         with mock.patch.dict(os.environ, FAKE_SYSLOG=log):
             code, text = self.run_nx("run")
         self.assertEqual(code, 1)
@@ -950,6 +989,36 @@ class Flow(Base):
         code, text = self.run_nx("verify")
         self.assertEqual(code, 1)
         self.assertNotIn("correct", text)
+
+    def test_installing_again_keeps_changed_files(self):
+        """The Siemens installer overwrites them, for example a tool library of the company."""
+        self.ready(install=True)
+        (self.nx / "UGII").mkdir(exist_ok=True)
+        (self.nx / "UGII/ugii_env.dat").write_text("my settings")
+        changed = next(n for n in NX_FILES if n.endswith(".txt"))
+        next(p for p in self.nx.rglob("*") if p.relative_to(self.nx).as_posix().lower() == changed.lower()).write_text("my work")
+        code, text = self.run_nx("install", self.home / "kit/kit", "--preset", "cam", "--accept-licenses")
+        self.assertEqual(code, 0, text)
+        kept = {p.name.lower(): p.read_text() for p in (self.home / "backup").rglob("*") if p.is_file()}
+        self.assertEqual(kept, {changed.rpartition("/")[2].lower(): "my work", "ugii_env.dat": "my settings"})
+
+    def test_folder_with_other_files_is_not_used(self):
+        other = self.dir / "disk"
+        (other / "src/wine-10.0-mine").mkdir(parents=True)
+        with mock.patch.dict(os.environ, NX_LINUX_HOME=str(other)):
+            for command in (["build"], ["integrate"], ["try"], ["start"]):
+                code, text = self.run_nx(*command)
+                self.assertEqual((code, "holds other files" in text), (1, True), text)
+        self.assertEqual([p.name for p in other.rglob("*")], ["src", "wine-10.0-mine"])
+
+    def test_neighbouring_folder_is_not_deleted(self):
+        (self.dir / "nx.part").mkdir()
+        self.assertEqual(self.run_nx("unpack", self.kit_zip(), "--to", self.dir / "nx")[0], 1)
+        self.assertTrue((self.dir / "nx.part").exists())
+
+    def test_start_refuses_root(self):
+        with mock.patch.object(os, "geteuid", lambda: 0):
+            self.assertIn("without sudo", self.start([])[1])
 
     def test_unknown_feature(self):
         self.ready()

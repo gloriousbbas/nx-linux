@@ -9,6 +9,7 @@ import collections
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import locale
 import lzma
@@ -18,6 +19,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -39,6 +41,8 @@ import fontalias  # noqa: E402
 import nxmsi  # noqa: E402
 
 VERSION = "0.1"
+# How messages call this program. The name alone works only after integrate and a new login, and may belong to another copy.
+ME = "nx-linux" if Path(shutil.which("nx-linux") or "/").resolve() == HERE / "nx-linux" else "./nx-linux"
 NX_DIR = "NX2606"
 NX_WIN_BASE = rf"C:\Siemens\{NX_DIR}"
 LANGUAGES = ("english", "german", "russian", "french", "spanish", "italian", "japanese", "korean",
@@ -191,16 +195,16 @@ def wrong_vc() -> list:
 
 def need_wine():
     if not os.access(wine_bin(), os.X_OK):
-        raise Problem("Our Wine is not built yet. First run: nx-linux build")
+        raise Problem(f"Our Wine is not built yet. First run: {ME} build")
 
 
 def need_prefix():
     need_wine()
     done = load_config().get("setup", [])
     if not (prefix() / "system.reg").exists() or any(key not in done for key, _, _ in SETUP):
-        raise Problem("The environment is not ready. First run: nx-linux setup --accept-licenses")
+        raise Problem(f"The environment is not ready. First run: {ME} setup --accept-licenses")
     if wrong := wrong_vc():
-        raise Problem(f"These Visual C++ libraries are not from Microsoft: {', '.join(wrong)}. To correct it: nx-linux setup --accept-licenses")
+        raise Problem(f"These Visual C++ libraries are not from Microsoft: {', '.join(wrong)}. To correct it: {ME} setup --accept-licenses")
 
 
 def need_7z():
@@ -268,6 +272,8 @@ def inspect_zip(path: Path) -> int:
     try:
         with zipfile.ZipFile(path) as z:
             infos = z.infolist()
+    except (FileNotFoundError, IsADirectoryError, PermissionError) as e:
+        raise Problem(f"Cannot open {path}: {e.strerror}. Give the path of the ZIP file itself, not of an unpacked folder.")
     except (zipfile.BadZipFile, OSError) as e:
         raise Problem(f"The archive is damaged or not completely downloaded: {e}. Download it again.")
     bad = [i.filename for i in infos if unsafe_name(i.filename)]
@@ -314,7 +320,7 @@ def unpack_member(zip_path: Path, info, target: Path):
     try:
         with zipfile.ZipFile(zip_path) as z, z.open(info) as src, open(target, "wb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
-    except (zipfile.BadZipFile, zlib.error, OSError) as e:
+    except (zipfile.BadZipFile, zlib.error, OSError, RuntimeError) as e:  # RuntimeError: a password or an unknown compression
         raise Problem(f"The file {info.filename} could not be unpacked: {e}")
 
 
@@ -325,6 +331,8 @@ def extract_zip(path: Path, dest: Path, jobs=3):
     if free < size * 1.1:
         raise Problem(f"Not enough space: {size / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free.")
     part = dest.with_name(dest.name + ".part")
+    if part.exists() and home() / "kit" not in part.parents:
+        raise Problem(f"The folder {part} is needed for unpacking, but it exists already. Rename or delete it.")
     shutil.rmtree(part, ignore_errors=True)
     part.mkdir()
     with zipfile.ZipFile(path) as z:
@@ -401,6 +409,13 @@ def find_kit(root: Path) -> dict:
     return kit
 
 
+def read_msi(path: Path):
+    try:
+        return nxmsi.Msi(path)
+    except (subprocess.CalledProcessError, KeyError, struct.error) as e:
+        raise Problem(f"The installer {path.name} cannot be read, it is probably damaged ({type(e).__name__}). Check the ZIP: {ME} check FILE.zip")
+
+
 def saved_kits() -> list:
     """Unpacked kits, the latest first."""
     return [p.parent for p in sorted((home() / "kit").glob(f"*/{SUMS}"), key=lambda p: -p.stat().st_mtime)]
@@ -408,7 +423,7 @@ def saved_kits() -> list:
 
 def saved_kit() -> Path:
     if not saved_kits():
-        raise Problem("The installer is not unpacked yet: nx-linux unpack FILE.zip")
+        raise Problem(f"The installer is not unpacked yet: {ME} unpack FILE.zip")
     return saved_kits()[0]
 
 
@@ -432,7 +447,7 @@ def installed_kit(folder=None) -> tuple:
     saved = load_config().get("kit")
     folders = [folder.resolve()] if folder else [*([Path(saved)] if saved else []), *saved_kits()]
     for root in dict.fromkeys(f for f in folders if f.is_dir()):
-        msi = nxmsi.Msi(find_kit(root)["msi"])
+        msi = read_msi(find_kit(root)["msi"])
         if registered(msi):
             save_config(kit=str(root))
             return root, msi
@@ -571,38 +586,38 @@ def cmd_doctor(_):
     line(True if os.path.exists("/dev/ntsync") else None, "Fast synchronisation with ntsync",
          "NX is slower without it: echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf && sudo modprobe ntsync")
     if os.access(wine_bin(), os.X_OK) and not wine_ready():
-        line(None, "Our Wine belongs to another version of nx-linux", "To update it: nx-linux build")
+        line(None, "Our Wine belongs to another version of nx-linux", f"To update it: {ME} build")
     else:
-        line(wine_ready(), "Our Wine", "nx-linux build")
+        line(wine_ready(), "Our Wine", f"{ME} build")
     server = wine_bin("wineserver")
     if server.is_file() and b"/dev/ntsync" not in server.read_bytes() + (home() / "wine/lib/wine/x86_64-unix/ntdll.so").read_bytes():
-        line(None, "Wine was built without ntsync", "NX will be slower. The file linux/ntsync.h from kernel 6.14 or newer is needed, then nx-linux build --fresh")
+        line(None, "Wine was built without ntsync", f"NX will be slower. The file linux/ntsync.h from kernel 6.14 or newer is needed, then {ME} build --fresh")
     ready = (prefix() / "system.reg").exists()
     if not done:
-        line(bool(saved_kits()), "The NX installer is unpacked" if saved_kits() else "The NX installer is not unpacked yet", "nx-linux unpack FILE.zip")
-    line(ready, "Environment", "nx-linux setup --accept-licenses")
+        line(bool(saved_kits()), "The NX installer is unpacked" if saved_kits() else "The NX installer is not unpacked yet", f"{ME} unpack FILE.zip")
+    line(ready, "Environment", f"{ME} setup --accept-licenses")
     if ready:
-        line(not wrong_vc(), "Visual C++ libraries from Microsoft", "nx-linux setup --accept-licenses")
+        line(not wrong_vc(), "Visual C++ libraries from Microsoft", f"{ME} setup --accept-licenses")
     half = load_config().get("installing")
-    line(done and not half, "The installation of NX is not finished" if half else "NX is installed" if done else "NX is not installed yet", "nx-linux install FILE.zip")
+    line(done and not half, "The installation of NX is not finished" if half else "NX is installed" if done else "NX is not installed yet", f"{ME} install FILE.zip")
     own = home() / "app"
     if own.is_dir() and HERE != own.resolve():
         same = program_files(own) == program_files(HERE)
-        line(same or None, f"The menu entry starts {'this' if same else 'another'} version of nx-linux", "To replace it by this one: nx-linux integrate")
+        line(same or None, f"The menu entry starts {'this' if same else 'another'} version of nx-linux", f"To replace it by this one: {ME} integrate")
     lic = load_config().get("license")
     if not lic:
-        line(False, "No licence server is set", "nx-linux license port@server")
+        line(False, "No licence server is set", f"{ME} license port@server")
     else:
         errors = [server_error(host, port) for host, port in parse_license(lic)]
         for err in errors:  # the address is not shown: problem reports ask for this output. One server that answers is enough
             line(err is None or (None if None in errors else False), "Licence server", err or "")
     if not done:
-        print("\nOne command does all of this in the right order: nx-linux start")
+        print(f"\nOne command does all of this in the right order: {ME} start")
     return 1 if bad else 0
 
 
 def build_dirs() -> list:
-    return [*(home() / "src").glob("build-*"), *(home() / "src").glob("wine-*/")]
+    return [d for d in (*(home() / "src").glob("build-*"), *(home() / "src").glob("wine-*/")) if not d.is_symlink()]
 
 
 def drop_old_builds():
@@ -620,7 +635,7 @@ def put_wine(new: Path) -> int:
             break
         time.sleep(1)
     else:
-        raise Problem("Programs of our Wine are still running. Close them (nx-linux stop) and repeat: the finished build is kept.")
+        raise Problem(f"Programs of our Wine are still running. Close them ({ME} stop) and repeat: the finished build is kept.")
     # The old Wine stays in wine.old: build --previous brings it back.
     old, spare = home() / "wine.old", home() / "wine.spare"
     shutil.rmtree(spare, ignore_errors=True)
@@ -630,7 +645,7 @@ def put_wine(new: Path) -> int:
     shutil.rmtree(old, ignore_errors=True)
     if spare.exists():
         spare.rename(old)
-        print("The previous Wine is kept, to go back to it: nx-linux build --previous")
+        print(f"The previous Wine is kept, to go back to it: {ME} build --previous")
     # Two parts of our Wine were copied into the environment, they have to be from the same version.
     done = load_config().get("setup", [])
     if "dotnet48" in done:
@@ -652,12 +667,12 @@ def download(digest: str, url: str, target: Path):
                 seen.update(block)
                 if total and sys.stdout.isatty():
                     print(f"\r  {100 * f.tell() // total} % ", end="", flush=True)
-    except OSError as e:
-        raise Problem(f"Wine could not be downloaded: {e}. Repeat, or compile it: nx-linux build --compile")
+    except (OSError, http.client.HTTPException) as e:
+        raise Problem(f"Wine could not be downloaded: {e}. Repeat, or compile it: {ME} build --compile")
     if sys.stdout.isatty():
         print()
     if seen.hexdigest() != digest:
-        raise Problem("The checksum of the downloaded Wine is wrong. Repeat, or compile it: nx-linux build --compile")
+        raise Problem(f"The checksum of the downloaded Wine is wrong. Repeat, or compile it: {ME} build --compile")
 
 
 def finished_wine(args) -> Path | None:
@@ -928,7 +943,7 @@ def cmd_unpack(args):
     src = args.zip.resolve()
     dest = (args.to or kit_path(src)).resolve()
     if dest.exists():
-        raise Problem(f"The folder already exists: {dest}. To check it: nx-linux verify")
+        raise Problem(f"The folder already exists: {dest}. To check it: {ME} verify")
     extract_zip(src, dest)
     print(f"Folder: {dest}")
 
@@ -938,7 +953,7 @@ def cmd_verify(args):
     if installed:
         need_7z()
         if load_config().get("installing"):
-            raise Problem("The installation of NX is not finished. Repeat: nx-linux install FILE.zip")
+            raise Problem(f"The installation of NX is not finished. Repeat: {ME} install FILE.zip")
         if args.repair:
             need_closed()
         root, msi = installed_kit(args.kit)
@@ -959,7 +974,7 @@ def cmd_verify(args):
         return 0
     left = check_installed(msi, entries, args.repair, new_backup())
     if left and not args.repair:
-        print("Nothing was changed. If you did not change these files yourself, restore the originals: nx-linux verify --repair")
+        print(f"Nothing was changed. If you did not change these files yourself, restore the originals: {ME} verify --repair")
     return 1 if left else 0
 
 
@@ -995,7 +1010,7 @@ def check_installed(msi, entries, write, backup=None) -> int:
     show("corrected", done["fixed"])
     show("could NOT be compared with the archive", done["failed"])
     left = len(known) + len(done["differs"]) + len(done["failed"])
-    print(f"Corrected: {len(done['fixed'])}, still wrong: {left}." if write or left else "All NX files are correct.")
+    print(f"Corrected: {len(done['fixed'])}, still wrong: {left}." if done["fixed"] or left else "All NX files are correct.")
     if backup and backup.exists():
         print(f"Previous copies: {backup}")
     return left
@@ -1008,13 +1023,25 @@ def router_finds_nx() -> bool:
     return f"{NX_WIN_BASE}\\".lower() in out.lower()
 
 
+def keep_changed(msi, features):
+    """The Siemens installer overwrites the files of an installed NX. The ones that somebody has changed go to backup first."""
+    backup, tree = new_backup(), nxmsi.Tree(nx_folder())
+    for name in nxmsi.CHANGED_LATER:
+        if (file := tree.path(name)).is_file():
+            (backup / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file, backup / name)
+    print("NX is already installed, saving files that were changed...", flush=True)
+    if left := check_installed(msi, msi.entries(features), write=True, backup=backup):
+        raise Problem(f"Files that could not be compared with the installer: {left}. Nothing was installed.")
+
+
 def cmd_install(args):
     need_prefix()
     need_7z()
     need_closed()
     cfg = load_config()
     if not cfg.get("license"):
-        raise Problem("First set the licence server: nx-linux license port@server")
+        raise Problem(f"First set the licence server: {ME} license port@server")
     if not args.accept_licenses:
         raise Problem("The silent installation accepts the terms of Siemens (link in the README). If you agree, add --accept-licenses")
     src = args.source.resolve()
@@ -1029,7 +1056,7 @@ def cmd_install(args):
         need_intact(kit_dir)
     else:
         print(f"Warning: there is no {SUMS} in the folder, so I did not check the installer itself. Installing from the ZIP is safer.", flush=True)
-    msi = nxmsi.Msi(find_kit(kit_dir)["msi"])
+    msi = read_msi(find_kit(kit_dir)["msi"])
     features = args.features.split(",") if args.features else PRESETS[args.preset]
     features = features if "ALL" in features else list(dict.fromkeys([*REQUIRED, *features]))
     need_version(msi)
@@ -1042,6 +1069,8 @@ def cmd_install(args):
     # The installer had finished and only the check after it was interrupted: no need to run it again.
     if not (cfg.get("installing") == request and registered(msi)):
         need_space(entries, spare=5e9, have=folder_size(nx_folder()))
+        if installed_exe() and registered(msi) and not cfg.get("installing"):
+            keep_changed(msi, cfg.get("features", ["ALL"]))
         save_config(installing=request)  # while this entry exists NX counts as not completely installed
         print(f"Installing NX, this takes a while. Log: {log}", flush=True)
         # INSTALLLEVEL: otherwise Wine switches off everything inside FEAT_OPTIONAL, even a feature named in ADDLOCAL.
@@ -1055,7 +1084,7 @@ def cmd_install(args):
     if not router_finds_nx():
         raise Problem(f"The files are there, but the installer did not register NX. See {prefix()}/drive_c/nx-msi.log")
     save_config(**request, installing=None)
-    print("NX is installed. Start it: nx-linux run")
+    print("NX is installed.")
 
 
 def folder_size(folder: Path) -> int:
@@ -1082,7 +1111,7 @@ def cmd_add(args):
     new, old = args.features.split(","), load_config().get("features", ["ALL"])
     known_features(msi, new)
     if "ALL" in new:  # add cannot write the settings of the Siemens installer, for all modules that would be too many
-        raise Problem("add takes names of single modules. To get all of them, install NX again: nx-linux install FILE.zip --preset full --accept-licenses")
+        raise Problem(f"add takes names of single modules. To get all of them, install NX again: {ME} install FILE.zip --preset full --accept-licenses")
     have = {e.path.lower() for e in msi.entries(old)}
     entries = [e for e in msi.entries(new) if e.path.lower() not in have]
     rows = 0 if "ALL" in old else msi.settings(new, old)
@@ -1163,9 +1192,9 @@ def need_nx() -> Path:
     need_prefix()
     exe = installed_exe()
     if not exe:
-        raise Problem("NX is not installed. First run: nx-linux install FILE.zip")
+        raise Problem(f"NX is not installed. First run: {ME} install FILE.zip")
     if load_config().get("installing"):
-        raise Problem("The installation of NX was interrupted and is not finished. Repeat: nx-linux install FILE.zip")
+        raise Problem(f"The installation of NX was interrupted and is not finished. Repeat: {ME} install FILE.zip")
     return exe
 
 
@@ -1205,7 +1234,7 @@ def cmd_try(_):
         raise Problem(f"All steps worked, but NX did not close properly afterwards. Log: {log}")
     save_config(unchecked=None)
     print(f"NX models, draws and saves correctly. Files of this check: {out}\n"
-          "This check does not open the window or the 3D view, look at those yourself: nx-linux run")
+          f"This check does not open the window or the 3D view, look at those yourself: {ME} run")
 
 
 def nx_logs() -> list:
@@ -1249,14 +1278,14 @@ def cmd_run(args):
                 code = subprocess.Popen([str(wine_bin()), *command], env=env, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, start_new_session=True).wait() or code
         if files and not before and not code and not wait_for_nx():
-            raise Problem(f"NX did not appear. To examine it: nx-linux diagnose\nLog: {log}")
+            raise Problem(f"NX did not appear. To examine it: {ME} diagnose\nLog: {log}")
     except KeyboardInterrupt:
         print("\nNX keeps running, close it in its own window.")
         return 0
     if not before and (own := [p for p in nx_logs() if p.stat().st_mtime >= started]) and crashed(own[0]):
-        raise Problem(f"NX closed with an error. To examine it: nx-linux diagnose\nNX log: {own[0]}")
+        raise Problem(f"NX closed with an error. To examine it: {ME} diagnose\nNX log: {own[0]}")
     if code:
-        raise Problem(f"NX did not start or closed with code {code}. To examine it: nx-linux diagnose")
+        raise Problem(f"NX did not start or closed with code {code}. To examine it: {ME} diagnose")
     return 0
 
 
@@ -1296,8 +1325,10 @@ def cmd_diagnose(args):
         print("NX did not close by itself: it crashed or was stopped. Last errors in the log:")
         text = own[0].read_text(encoding="utf-8", errors="replace").splitlines()
         # Lines about the licence are not shown: they contain the server address and names.
+        lic = load_config().get("license")
+        hosts = [re.escape(name) for host, _ in (parse_license(lic) if lic else ()) for name in {host, host.split(".")[0]} if len(name) > 3]
         errors = [t.strip() for t in text if re.search(r"\*\*\* EXCEPTION|access violation|fatal", t, re.I)
-                  and not re.search(r"licen[cs]e|lmldr|\d+@", t, re.I)]
+                  and not re.search("|".join([r"licen[cs]e|lmldr|\d+@", *hosts]), t, re.I)]
         print("\n".join(f"  {t[:200]}" for t in errors[-8:]) or "  there are no entries about errors")
 
 
@@ -1380,7 +1411,7 @@ def ask(question, default="") -> str:
     try:
         return input(question + (f" [{default}]" if default else "") + ": ").strip() or default
     except EOFError:
-        raise Problem("There are questions, but nobody to answer them. Give everything at once: nx-linux start FILE.zip --license port@server "
+        raise Problem(f"There are questions, but nobody to answer them. Give everything at once: {ME} start FILE.zip --license port@server "
                       "--preset design --accept-licenses")
 
 
@@ -1393,12 +1424,13 @@ def choose_zip() -> Path:
     here = sorted(Path(folder or Path.home() / "Downloads").glob("Siemens*.zip"), key=lambda p: p.stat().st_mtime)
     while True:
         answer = ask("ZIP with the NX installer, you can drag the file into this window", str(here[-1]) if here else "")
+        if not answer:
+            print("  Give the path of the ZIP file.")
+            continue
         # A terminal inserts a dropped file in quotes, with \\ before spaces or as file://
         answer = unquote(answer[7:]) if answer.startswith("file://") else answer.strip("'\"").replace("\\ ", " ")
         path = Path(answer).expanduser()
         try:
-            if not path.is_file():
-                raise Problem(f"File not found: {path}")
             inspect_zip(path)
             return path.resolve()
         except Problem as e:
@@ -1434,6 +1466,7 @@ def choose_preset() -> str:
         for i, (name, _) in enumerate(CHOICES, 1):
             if answer in (str(i), name):
                 return name
+        print(f"  Enter a number from 1 to {len(CHOICES)} or a name.")
 
 
 def absent_packages(names) -> list:
@@ -1453,7 +1486,7 @@ def system_command() -> str:
     if not shutil.which("dpkg-query") or absent_packages(["dpkg"]):
         print(f"This is not Ubuntu or Debian. Install yourself what is called here: {' '.join(names)}")
     elif missing := absent_packages(names):
-        parts.append(f"apt-get update && apt-get install -y --no-install-recommends {' '.join(missing)}")
+        parts.append(f"apt-get update && apt-get install -y --no-remove --no-install-recommends {' '.join(missing)}")
     if not os.path.exists("/dev/ntsync") and shutil.which("modinfo") and not subprocess.run(["modinfo", "ntsync"], capture_output=True).returncode:
         parts.append("{ echo ntsync > /etc/modules-load.d/ntsync.conf && modprobe ntsync || true; }")  # NX also works without it
     return " && ".join(parts)
@@ -1472,7 +1505,7 @@ def check_before_start(zip_path, kit_dir: Path, preset: str):
     size = 0
     with tempfile.TemporaryDirectory(dir=home()) as tmp:
         if kit_dir.exists():
-            msi = nxmsi.Msi(find_kit(kit_dir)["msi"])
+            msi = read_msi(find_kit(kit_dir)["msi"])
         else:
             size = inspect_zip(zip_path) * 1.1
             with zipfile.ZipFile(zip_path) as z:
@@ -1480,7 +1513,7 @@ def check_before_start(zip_path, kit_dir: Path, preset: str):
                 if not inner:
                     raise Problem(f"SiemensNX.msi or SiemensDesigncenter.msi was not found in {zip_path}")
                 inner.filename = "nx.msi"
-                msi = nxmsi.Msi(Path(z.extract(inner, tmp)))
+                msi = read_msi(Path(z.extract(inner, tmp)))
         need_version(msi)
         done = installed_exe() and not load_config().get("installing")
         entries = [] if done else msi.entries(PRESETS[preset] if preset == "full" else [*REQUIRED, *PRESETS[preset]])
@@ -1489,7 +1522,7 @@ def check_before_start(zip_path, kit_dir: Path, preset: str):
     free = shutil.disk_usage(home()).free
     print(f"Disk space: {size / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free.")
     if free < size:
-        raise Problem("Not enough disk space. Free some or choose a smaller preset and repeat: nx-linux start")
+        raise Problem(f"Not enough disk space. Free some or choose a smaller preset and repeat: {ME} start")
 
 
 def child(argv) -> int:
@@ -1505,7 +1538,7 @@ def update():
     """NX is installed. If nx-linux is newer, updates Wine and the program behind the menu icon."""
     own = home() / "app"
     if own.is_dir() and version_in(own) > version_in(HERE):
-        raise Problem("A newer version of nx-linux is already installed, this folder holds an older one. Start NX: nx-linux run")
+        raise Problem(f"A newer version of nx-linux is already installed, this folder holds an older one. Start NX: {ME} run")
     if not wine_ready() and agree("This version of nx-linux needs a new Wine. Install it now? (y/n)"):
         install_packages(system_command())
         if code := child(["build"]):
@@ -1513,9 +1546,9 @@ def update():
     if HERE != own.resolve() and (not own.is_dir() or program_files(own) != program_files(HERE)):
         if code := child(["integrate"]):
             return code
-    print("NX is already installed. Start it: nx-linux run")
+    print(f"NX is already installed. Start it: {ME} run")
     if load_config().get("unchecked"):
-        print("Its last check did not succeed. When the licence server is reachable, repeat: nx-linux try")
+        print(f"Its last check did not succeed. When the licence server is reachable, repeat: {ME} try")
     return 0
 
 
@@ -1523,7 +1556,7 @@ def install_packages(system: str):
     if system:
         print(f"\nYour password is needed to install system packages. The command:\n  sudo sh -c '{system}'", flush=True)
         if subprocess.run(["sudo", "sh", "-c", system]).returncode:
-            raise Problem("The system packages were not installed, the reason is above. Then repeat: nx-linux start")
+            raise Problem(f"The system packages were not installed, the reason is above. Then repeat: {ME} start")
 
 
 def cmd_start(args):
@@ -1533,9 +1566,11 @@ def cmd_start(args):
         given = {"FILE.zip": args.zip, "--license": args.license, "--bundle": args.bundle, "--preset": args.preset}
         if unused := [name for name, value in given.items() if value]:
             print(f"NX is already installed, so start does not use: {', '.join(unused)}.\n"
-                  "Another licence server: nx-linux license port@server\n"
-                  "Other modules: nx-linux install FILE.zip --preset NAME --accept-licenses")
+                  f"Another licence server: {ME} license port@server\n"
+                  f"Other modules: {ME} install FILE.zip --preset NAME --accept-licenses")
         return update()
+    if os.geteuid() == 0:
+        raise Problem(f"Run this without sudo: {ME} start. It asks for your password itself when it needs it.")
     if platform.machine() != "x86_64" or "sse4_2" not in Path("/proc/cpuinfo").read_text():
         raise Problem("An x86-64 processor with SSE4.2 is needed, almost every one since 2011 has it.")
     resumed = bool(plan)
@@ -1595,15 +1630,15 @@ def cmd_start(args):
         print(f"\n[{i}/{len(steps)}] {title}" + (": already done" if ready else ""), flush=True)
         code = 0 if ready else child(argv)
         if code == 130:
-            print("\nInterrupted. To continue: nx-linux start")
+            print(f"\nInterrupted. To continue: {ME} start")
             return code
         if code and argv == ["try"]:
             save_config(start=None)
-            raise Problem("NX is installed, but the check failed, the reason is above. When the licence server is reachable, repeat: nx-linux try")
+            raise Problem(f"NX is installed, but the check failed, the reason is above. When the licence server is reachable, repeat: {ME} try")
         if code:
-            raise Problem("This step failed, the reason is above. When it is corrected, repeat: nx-linux start")
+            raise Problem(f"This step failed, the reason is above. When it is corrected, repeat: {ME} start")
     save_config(start=None)
-    print("\nEverything is ready. NX is in the application menu, from the terminal: nx-linux run")
+    print(f"\nEverything is ready. NX is in the application menu, from the terminal: {ME} run")
     if not load_config().get("bundle"):
         print("If NX says \"There are no licenses available\": File > Utilities > Select Bundles, choose your bundles and restart NX.")
 
@@ -1644,7 +1679,7 @@ def main(argv=None) -> int:
     c.add_argument("--kit", type=Path, help="folder of the installer, if it was not unpacked by unpack")
     c.add_argument("--accept-licenses", action="store_true")
     add("check", cmd_check, "check that the ZIP is not damaged").add_argument("zip", type=Path)
-    c = add("unpack", cmd_unpack, "unpack the ZIP and compare every file with the disk", lock=True)
+    c = add("unpack", cmd_unpack, "unpack the ZIP and check every file", lock=True)
     c.add_argument("zip", type=Path)
     c.add_argument("--to", type=Path, help="where to unpack")
     add("try", cmd_try, "check NX at work: part, drawing, PDF, STEP")
@@ -1678,9 +1713,12 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     if not args.cmd:
         p.print_help()
-        print("\nBegin with this: nx-linux start")
+        print(f"\nBegin with this: {ME} start")
         return 0
     try:
+        if os.environ.get("NX_LINUX_HOME") and home().is_dir() and any(home().iterdir()) \
+                and not any((home() / n).exists() for n in (".lock", "config.json")):
+            raise Problem(f"The folder NX_LINUX_HOME={home()} holds other files. Name a new or an empty folder.")
         with alone(args.cmd + " --repair" * getattr(args, "repair", False)) if args.lock else contextlib.nullcontext():
             return args.func(args) or 0
     except (Problem, OSError, subprocess.CalledProcessError) as e:  # OSError: for example a full disk

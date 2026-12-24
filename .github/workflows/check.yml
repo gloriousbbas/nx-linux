@@ -8,7 +8,7 @@ jobs:
   tests:
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends 7zip fontconfig fonts-liberation fonts-dejavu-core ghostscript gcc-mingw-w64
       - run: python3 -m unittest discover -s tests
       - run: bash -n build-wine.sh && bash -n pack-wine.sh && bash -n print-pdf.sh && bash -n tests/wine/run.sh && bash dotnet-loader/build.sh "$RUNNER_TEMP/loader"

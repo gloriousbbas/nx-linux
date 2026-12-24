@@ -4,7 +4,7 @@
 # gl.c and NetCheck.cs have to be started by hand: they need a graphics card and the real .NET Framework.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-wine=$(realpath "$1")/bin/wine
+wine=$(realpath "${1:?the folder of the Wine is missing}")/bin/wine
 tmp=$(mktemp -d)
 export WINEPREFIX=$tmp/prefix WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
 trap '"${wine}server" -k || true; "${wine}server" -w; rm -rf "$tmp"' EXIT

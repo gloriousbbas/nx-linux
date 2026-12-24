@@ -4,9 +4,9 @@ Installs and runs Siemens NX 2606 (Designcenter) on Linux with its own patched b
 
 Your system's Wine is not touched. Siemens files and the licence check are not changed.
 
-> **Experimental.** Used on one PC with Kubuntu 26.04 and one graphics card. Also installed twice on a clean Ubuntu 26.04 in a virtual machine without a graphics card, where NX opened, turned and saved an assembly of 172 parts. Work on copies of your parts and keep backups.
+> **Experimental.** Used on one PC with Kubuntu 26.04 and an NVIDIA graphics card. Also installed twice on a clean Ubuntu 26.04 in a virtual machine without a graphics card, where NX opened, turned and saved an assembly of 172 parts. Work on copies of your parts and keep backups.
 >
-> **Unofficial.** Not affiliated with or endorsed by Siemens. You need your own NX installer and a valid licence; neither is included, and Siemens does not support NX on Linux. Check that your licence terms allow this use.
+> **Unofficial.** Not affiliated with or endorsed by Siemens. You need your own NX installer and a valid licence; neither is included, and Siemens no longer supports NX with a window on Linux. Check that your licence terms allow this use.
 
 ## What works
 
@@ -35,13 +35,13 @@ Not tested: other distributions and graphics cards, whole working days without a
 
 ## Install
 
-On the GitHub page choose Code > Download ZIP, unpack it and open a terminal in that folder. If your licence server is only reachable through a VPN, connect it first.
+Download "Source code (zip)" of the [latest release](https://github.com/gloriousbbas/nx-linux/releases/latest), unpack it and open a terminal in that folder. If your licence server is only reachable through a VPN, connect it first.
 
 ```bash
 ./nx-linux start
 ```
 
-It asks for the ZIP, the licence server and the modules, then does everything else: system packages, Wine, the Microsoft components, NX, the menu entry and a short check. It downloads a finished Wine if there is one for this version of nx-linux. Otherwise it compiles Wine, which can take an hour or more. If something interrupts it, run the same command again: it continues with the step that was not finished.
+It asks for the ZIP, the licence server, the licence bundle (press Enter if you do not know it) and the modules, then for your password, and does everything else: system packages, Wine, the Microsoft components, NX, the menu entry and a short check. It downloads a finished Wine and checks its SHA-256. If there is none for this version of nx-linux, it compiles Wine, which can take an hour or more. If something interrupts it, run the same command again: it continues with the step that was not finished.
 
 `start` shows the terms of [Microsoft Visual C++](https://visualstudio.microsoft.com/license-terms/), .NET Framework (`eula.rtf` inside its installer), [.NET](https://github.com/dotnet/core/blob/main/license-information-windows.md), [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) and [Siemens](https://www.siemens.com/sw-terms) and asks you to accept them. Microsoft allows .NET Framework only for people who have a Windows licence.
 
@@ -64,7 +64,7 @@ Afterwards NX is in your application menu and `.prt` files open with a double cl
 ./nx-linux build                               # downloads Wine or compiles it
 ./nx-linux unpack INSTALLER.zip                # unpacks and checks every file
 ./nx-linux setup --accept-licenses             # .NET, Visual C++, WebView2 from the installer, fonts, PDF printer
-./nx-linux license 29000@SERVER --bundle BUNDLE
+./nx-linux license 29000@SERVER
 ./nx-linux install INSTALLER.zip --preset design --accept-licenses
 ./nx-linux try                                 # the check described above
 ./nx-linux integrate                           # menu entry, the command nx-linux, .prt files open with a double click
@@ -96,7 +96,7 @@ After the installation you can delete the ZIP. Keep the unpacked installer, `ver
 | The check at the end failed | When the licence server is reachable: `./nx-linux try` |
 | NX behaves strangely or does not start | `./nx-linux doctor` shows what is missing, `./nx-linux diagnose` reads the last logs, `./nx-linux verify` compares NX with the installer |
 
-If you [report a problem](.github/ISSUE_TEMPLATE/problem.md), first remove your licence server and user name from logs and `config.json`.
+If you [report a problem](https://github.com/gloriousbbas/nx-linux/issues/new?template=problem.md), first remove your licence server and user name from logs and `config.json`. One person maintains this project, so answers can take a while.
 
 ## Other commands
 
@@ -120,7 +120,7 @@ Close NX first.
 ```bash
 ./nx-linux integrate --remove
 ./nx-linux stop
-rm -r ~/.local/share/nx-linux
+rm -rf ~/.local/share/nx-linux
 ```
 
 The last command also deletes your NX settings and everything you saved inside that folder. The system packages, `/etc/modules-load.d/ntsync.conf` and your PDFs stay.
@@ -131,9 +131,7 @@ The last command also deletes your NX settings and everything you saved inside t
 - `build-wine.sh`, `patches/`: Wine 11.23 with fixes for NX. Each patch says what it changes and where it comes from
 - `pack-wine.sh`, `wine-ready.txt`: the archives with the finished Wine and the list of them
 - `dotnet-loader/`: a small `mscoree.dll` that starts the real .NET Framework instead of Mono
-- `fontalias.py`: gives free fonts the names that NX looks for, such as Arial
-- `pdfprinter.c`, `print-pdf.sh`: the PDF printer
-- `tests/`: `python3 -m unittest discover -s tests` runs without NX, `tests/wine/run.sh` checks the patched Wine
+- `tests/`: `python3 -m unittest discover -s tests` runs without NX, `tests/wine/run.sh FOLDER` checks the patched Wine in that folder
 
 ## Licence and origins
 

@@ -12,12 +12,12 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $(bash build-wine.sh --packages)
       - run: bash build-wine.sh "$RUNNER_TEMP/nx"
       - run: bash pack-wine.sh "$RUNNER_TEMP/nx" "$RUNNER_TEMP/out" | tee -a "$GITHUB_STEP_SUMMARY"
         shell: bash  # with pipefail: an error of pack-wine.sh must not get lost in the pipe
-      - run: gh release create "wine-$(bash build-wine.sh --tag)" --draft --title "Wine for nx-linux" --notes "Wine 11.23 with the patches of nx-linux and its source code. nx-linux downloads it by itself." "$RUNNER_TEMP"/out/*
+      - run: gh release create "wine-$(bash build-wine.sh --tag)" --draft --title "Wine for nx-linux" --notes-file .github/wine-release.md "$RUNNER_TEMP"/out/*
         env:
           GH_TOKEN: ${{ github.token }}
       # Last, so that an error here does not cost another hour of compiling
