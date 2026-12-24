@@ -901,6 +901,20 @@ class Flow(Base):
         self.assertIn("model.c", text)
         self.assertNotIn("secret", text)
 
+    def test_full_memory_is_named(self):
+        self.ready(install=True)
+        tools = self.dir / "journal"
+        tools.mkdir()
+        line = "Out of memory: Killed process 7431 ({}) total-vm:53417904kB, anon-rss:1606488kB"
+        for victim, expected in (("ugraf.exe", True), ("firefox", False)):
+            (tools / "journalctl").write_text(f"#!/bin/sh\necho '{line.format(victim)}'\n")
+            (tools / "journalctl").chmod(0o755)
+            with mock.patch.dict(os.environ, FAKE_SYSLOG="started\n", PATH=f"{tools}:{os.environ['PATH']}"):
+                code, text = self.run_nx("run")
+                self.assertEqual(code, 1)
+                self.assertEqual("memory was full" in text, expected, text)
+                self.assertEqual("memory was full" in self.run_nx("diagnose")[1], expected)
+
     def test_old_nx_logs_are_removed(self):
         self.ready(install=True)
         temp = nx.prefix() / "drive_c/users/me/AppData/Local/Temp"

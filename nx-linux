@@ -1283,6 +1283,8 @@ def cmd_run(args):
         print("\nNX keeps running, close it in its own window.")
         return 0
     if not before and (own := [p for p in nx_logs() if p.stat().st_mtime >= started]) and crashed(own[0]):
+        if memory_ran_out(started):
+            raise Problem(MEMORY_FULL)
         raise Problem(f"NX closed with an error. To examine it: {ME} diagnose\nNX log: {own[0]}")
     if code:
         raise Problem(f"NX did not start or closed with code {code}. To examine it: {ME} diagnose")
@@ -1298,6 +1300,18 @@ def wait_for_nx(start=90) -> bool:
             return seen
         seen = seen or alive
         time.sleep(3)
+
+
+def memory_ran_out(since: float) -> bool:
+    """Whether Linux stopped NX because the memory was full. Without the right to read the system journal the answer is no."""
+    with contextlib.suppress(OSError):
+        command = ["journalctl", "-k", "-q", "-o", "cat", "--no-pager", f"--since=@{int(since)}"]
+        text = subprocess.run(command, capture_output=True, text=True, errors="replace").stdout
+        return bool(re.search(r"Killed process \d+ \(ugraf\.exe\)", text))
+    return False
+
+
+MEMORY_FULL = "The memory was full, so Linux stopped NX. Close other programs or add swap space."
 
 
 def cmd_diagnose(args):
@@ -1321,6 +1335,8 @@ def cmd_diagnose(args):
         print("NX is open now, its log is still being written.")
     elif not crashed(own[0]):
         print("NX closed normally.")
+    elif memory_ran_out(own[0].stat().st_mtime):  # the last entry in the log is older than the end of NX
+        print(MEMORY_FULL)
     else:
         print("NX did not close by itself: it crashed or was stopped. Last errors in the log:")
         text = own[0].read_text(encoding="utf-8", errors="replace").splitlines()
