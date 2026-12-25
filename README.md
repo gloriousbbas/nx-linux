@@ -8,7 +8,7 @@ Your system's Wine is not touched. Siemens files and the licence check are not c
 
 > **Experimental.** Used on one PC with Kubuntu 26.04 and an NVIDIA graphics card. Also installed three times on a clean Ubuntu 26.04 in a virtual machine without a graphics card, where NX opened, turned and saved an assembly of 172 parts. Work on copies of your parts and keep backups.
 >
-> **Mostly written by AI.** An AI assistant (Claude) wrote most of this code. The next section says what was tested and what was not.
+> **Mostly written by AI.** An AI assistant (Claude) wrote most of this code, including most of the Wine patches. Wine does not accept such code, so none of it is sent there. Everything taken from other people is named in [NOTICE.md](NOTICE.md). The next section says what was tested and what was not.
 >
 > **Unofficial.** Not affiliated with or endorsed by Siemens. You need your own NX installer and a valid licence; neither is included, and Siemens no longer supports NX with a window on Linux. Check that your licence terms allow this use.
 
@@ -27,6 +27,8 @@ Your system's Wine is not touched. Siemens files and the licence check are not c
 "Worked" means that the examples on the test PC ran and their results looked right. Nobody has compared them with NX on Windows, so check important calculations and toolpaths yourself.
 
 Not tested: other distributions and graphics cards, whole working days without a restart, Teamcenter, SpaceMouse, two monitors, acoustics, rotor dynamics, simulation of 3D printing, ship design.
+
+If you try it on another computer, please [say how it went](https://github.com/gloriousbbas/nx-linux/issues/new?template=worked.md), also when everything worked.
 
 ## Requirements
 
